@@ -1,0 +1,14 @@
+# Lightweight requirements for Free-Tier Web API hosting (excludes Playwright/Chromium)
+python-dotenv>=1.0.1
+tenacity>=9.0.0
+SQLAlchemy>=2.0.35
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+PyJWT>=2.9.0
+google-genai>=3.5.0
+pydantic>=2.10.0
+PyMuPDF>=1.25.0
+Pillow>=11.0.0
+openpyxl>=3.1.5
+pandas>=2.2.3

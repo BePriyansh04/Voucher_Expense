@@ -1,0 +1,34 @@
+# Secrets & Local Environment
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Downloaded ERP Data & Runtime Artifacts
+downloaded_data/
+output/
+logs/
+database/*.db
+database/*.db-journal
+*.xls
+*.xlsx
+!master/Expense_Rules_Master.xlsx
+
+# Web UI accounts (hashed) and token signing key
+users.json
+database/.app_secret
+.app_secret
+
+# Frontend build and dependencies (Vercel / Docker build them)
+frontend/node_modules/
+frontend/dist/
+
+# Local tooling
+.claude/

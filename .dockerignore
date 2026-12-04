@@ -1,0 +1,23 @@
+# Secrets: set these as Render environment variables instead
+.env
+.env.*
+!.env.example
+users.json
+.app_secret
+database/.app_secret
+
+# Local data: production data lives on Render's /data disk
+database/*.db
+database/*.db-journal
+downloaded_data/
+output/
+logs/
+
+# Build output and caches (the image builds the UI itself)
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.claude/
+deploy/

@@ -1,0 +1,45 @@
+# Render Blueprint - FREE plan. Backend API only; the web page is on Vercel.
+# Render dashboard -> New -> Blueprint -> pick this repository.
+#
+# Free-plan limits this setup lives with:
+#   * sleeps after 15 min with no requests; the next request wakes it (~1 min).
+#     An open run page keeps it awake while a run is going.
+#   * no disk: database, reports and downloaded bills are wiped on every
+#     restart / sleep / redeploy. Download each report when the run finishes.
+#   * sign-in: one shared team account "Voucher" is built in (password hash only).
+#     To change its password, add env var APP_DEFAULT_PASSWORD in the dashboard.
+#   * 512 MB RAM: Chromium + Gemini reads are kept small (concurrency 3).
+services:
+  - type: web
+    name: voucher-verification-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: singapore
+    numInstances: 1            # the run queue is in memory: never scale out
+    healthCheckPath: /api/health
+    envVars:
+      # Secrets: Render asks for these on first deploy.
+      - key: ERP_USERNAME
+        sync: false
+      - key: ERP_PASSWORD
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS          # your Vercel address, e.g. https://voucher-ui.vercel.app
+        sync: false
+      - key: APP_SECRET_KEY        # signs sign-in tokens
+        generateValue: true
+      # Plain settings
+      - key: ERP_COMPANY
+        value: DESIRE ENERGY SOLUTIONS PVT LTD
+      - key: ERP_YEAR
+        value: "2026-27"
+      - key: ENABLE_GEMINI_API
+        value: "true"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_FALLBACK_MODELS
+        value: gemini-3.8-flash,gemini-3.6-flash
+      - key: GEMINI_MAX_CONCURRENCY
+        value: "3"

@@ -1,0 +1,33 @@
+# Core configuration & utilities
+python-dotenv>=1.0.1
+PyYAML>=6.0.2
+requests>=2.32.3
+tenacity>=9.0.0
+SQLAlchemy>=2.0.35
+
+# Web API & Auth
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+PyJWT>=2.9.0
+
+# Phase 2-3: ERP Browser Automation & HTML Parsing
+playwright>=1.49.0
+beautifulsoup4>=4.12.3
+lxml>=5.3.0
+
+# Phase 4: Document Processing, OCR & Gemini AI
+google-genai>=3.5.0
+pydantic>=2.10.0
+PyMuPDF>=1.25.0
+Pillow>=11.0.0
+pytesseract>=0.3.13
+
+# Phase 5-7: Data Processing & Excel Reporting
+pandas>=2.2.3
+openpyxl>=3.1.5
+xlrd>=2.0.1
+
+# Phase 9: Testing
+pytest>=8.3.4
+httpx>=0.28.0

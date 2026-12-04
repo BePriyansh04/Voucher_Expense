@@ -1,0 +1,36 @@
+{
+  "app_name": "Desire Energy AI Expense Voucher Agent",
+  "erp": {
+    "base_url": "https://ierp.desireenergy.in",
+    "login_url": "https://ierp.desireenergy.in/allinone/Login.aspx",
+    "dashboard_url": "https://ierp.desireenergy.in/allinone/Dashboard/Dashboard.aspx",
+    "finance_default_url": "https://ierp.desireenergy.in/DesireIERP/General/Default.aspx",
+    "cash_pay_vouchers_url": "https://ierp.desireenergy.in/DesireIERP/General/CashPayVouchers.aspx",
+    "cash_pay_voucher_detail_url": "https://ierp.desireenergy.in/DesireIERP/General/CashPayVoucher.aspx",
+    "view_upload_files_url": "https://ierp.desireenergy.in/DesireIERP/General/ViewUploadedFiles.aspx",
+    "date_format": "%d-%b-%Y",
+    "headless": false,
+    "slow_mo_ms": 0,
+    "navigation_timeout_ms": 45000,
+    "download_timeout_ms": 45000
+  },
+  "paths": {
+    "downloaded_vouchers_dir": "downloaded_data/vouchers",
+    "supporting_documents_dir": "downloaded_data/supporting_documents",
+    "extracted_data_dir": "downloaded_data/extracted_data",
+    "output_dir": "output",
+    "logs_dir": "logs",
+    "master_rules_path": "master/Expense_Rules_Master.xlsx",
+    "database_path": "database/voucher_agent.db"
+  },
+  "gemini": {
+    "enabled": false,
+    "model": "gemini-3.5-flash-lite",
+    "timeout_seconds": 60,
+    "max_retries": 3,
+    "max_concurrency": 8,
+    "thinking_level": "low",
+    "image_max_side": 1800,
+    "fallback_models": ["gemini-3.8-flash", "gemini-3.6-flash"]
+  }
+}
