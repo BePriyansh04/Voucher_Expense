@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 users.json
+employees.json
 .app_secret
 database/.app_secret
 

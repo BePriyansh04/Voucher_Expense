@@ -43,3 +43,10 @@ services:
         value: gemini-3.8-flash,gemini-3.6-flash
       - key: GEMINI_MAX_CONCURRENCY
         value: "3"
+      # iERP is reached over the internet from here, not an office LAN, and this
+      # instance is small, so every page load is slower than on a developer's
+      # laptop. Generous waits here, not a code change.
+      - key: ERP_NAVIGATION_TIMEOUT_MS
+        value: "120000"
+      - key: ERP_DOWNLOAD_TIMEOUT_MS
+        value: "120000"

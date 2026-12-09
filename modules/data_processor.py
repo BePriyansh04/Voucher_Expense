@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,10 @@ class NormalizedVoucherLine:
     supporting_docs_url: str = ""
     voucher_url: str = ""
     source_hash: str = ""
+    # "Cash Payment" or "Tour Expense". Tour lines also carry the TA/DA context
+    # (designation, city type, times, km, per-day totals) the policy check needs.
+    voucher_kind: str = "Cash Payment"
+    tour: dict[str, Any] = field(default_factory=dict)
 
     def compute_source_hash(self) -> str:
         payload = asdict(self)
@@ -56,6 +60,11 @@ class NormalizedVoucherLine:
         # incremental hash stable so a changed base URL does not reprocess everything.
         payload.pop("supporting_docs_url", None)
         payload.pop("voucher_url", None)
+        # Cash lines hash exactly as before the tour fields existed, so adding tour
+        # support does not make every cash line look changed.
+        if payload.get("voucher_kind") == "Cash Payment" and not payload.get("tour"):
+            payload.pop("voucher_kind", None)
+            payload.pop("tour", None)
         return compute_dict_hash(payload)
 
     def to_dict(self) -> dict[str, Any]:

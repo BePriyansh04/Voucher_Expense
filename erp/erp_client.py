@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -127,6 +128,95 @@ def read_stable_content(page: Any, attempts: int = 4, settle_ms: int = 1200) -> 
         f"Page kept navigating after {attempts} attempts; could not read its HTML. "
         f"Last error: {last_error}"
     )
+
+
+def click_postback(locator: Any, label: str = "control", timeout_ms: int = 15000) -> None:
+    """Click a control that triggers an ASP.NET postback, without blocking on it.
+
+    Playwright's `click()` does not return when the click lands: it then waits
+    for any navigation the click scheduled, using the page's default timeout.
+    iERP answers nearly every click with a postback, so on a slow link - a cloud
+    server reaching iERP across the internet, rather than a laptop on the office
+    network - that wait can expire *inside* `click()`. The caller's own retry and
+    error handling never runs, and the run dies with a bare
+
+        TimeoutError: Locator.click: Timeout 45000ms exceeded ...
+        click action done - waiting for scheduled navigations to finish
+
+    where the click in fact succeeded. `no_wait_after` hands the waiting back to
+    the caller, which knows what it is waiting for (a URL change, a changed grid)
+    and can retry or report properly.
+    """
+    try:
+        locator.click(no_wait_after=True, timeout=timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        # The click may still have landed; let the caller's own wait decide.
+        logger.warning("Click on %s reported %s; continuing to the explicit wait.", label, type(exc).__name__)
+
+
+def click_and_navigate(page: Any, locator: Any, label: str = "control", timeout_ms: int = 45000) -> None:
+    """Click a control that reloads the page, then wait for that reload.
+
+    The companion to `click_postback`: use this where the click is expected to
+    replace the page (a menu link, the Filter button). Clicking with
+    `no_wait_after` and waiting here means a slow reply is waited out properly
+    instead of expiring inside `click()`, while `expect_navigation` makes sure
+    the code after the click sees the NEW page - without it the next line can
+    read the old one and decide the click failed.
+    """
+    try:
+        with page.expect_navigation(timeout=timeout_ms):
+            locator.click(no_wait_after=True, timeout=min(timeout_ms, 20000))
+    except Exception as exc:  # noqa: BLE001 - iERP may answer without a full navigation
+        logger.warning("No page load seen after clicking %s (%s); continuing to check.", label, type(exc).__name__)
+    try:
+        page.wait_for_load_state("networkidle", timeout=timeout_ms)
+    except Exception:  # noqa: BLE001 - a page that never goes quiet is not a failure
+        pass
+
+
+def wait_visible(page: Any, selector: str, timeout_ms: int) -> bool:
+    """Is this selector actually on screen within the budget?
+
+    iERP's sidebar keeps submenu links in the DOM while the menu is collapsed,
+    so "the link exists" says nothing about whether it can be clicked. Waiting
+    for it to become visible is what tells us the menu really opened - a fixed
+    pause does not, and is either too short on a loaded server or wasted time
+    on a fast one.
+    """
+    try:
+        page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_for_url_contains(page: Any, fragment: str, timeout_ms: int) -> bool:
+    """Poll until the page's URL contains `fragment`. iERP often moves in two
+    steps (a reply, then a redirect by script), so one glance can land between."""
+    deadline = time.monotonic() + max(timeout_ms, 1000) / 1000
+    needle = fragment.lower()
+    while True:
+        try:
+            if needle in page.url.lower():
+                return True
+        except Exception:  # noqa: BLE001 - mid-navigation; look again
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            page.wait_for_timeout(250)
+        except Exception:  # noqa: BLE001
+            return False
+
+
+def describe_page(page: Any) -> str:
+    """Where the browser actually is, for error messages. Production failures are
+    read from the run log, where the URL and title say far more than a stack."""
+    try:
+        return f"{page.url} ({page.title()!r})"
+    except Exception:  # noqa: BLE001
+        return "an unreadable page"
 
 
 @contextmanager

@@ -68,6 +68,18 @@ def build_voucher_context(lines: list[Any], rules: Any) -> str:
         f"project {head.project_name}; voucher total INR {head.voucher_total_amount:,.2f}.",
         "Bill-to company should be Desire Energy Solutions Pvt. Ltd.",
     ]
+    tour = getattr(head, "tour", None) or {}
+    if tour:
+        out.append(
+            f"This is a TOUR EXPENSE voucher ({tour.get('tour_voucher_type') or 'type not set'}) for a "
+            f"{tour.get('designation') or 'employee'}; tour {tour.get('from_date')} to {tour.get('to_date')}. "
+            "Under the TA/DA policy, payment proof is mandatory for every bill; a personal vehicle claim "
+            "needs prior written HOD approval; DA needs no bill. "
+            "Note: A single tour expense line (e.g. Food Expenses, Lodging, Travel) can have MULTIPLE "
+            "supporting bills/receipts from DIFFERENT restaurants or vendors whose amounts add up to the claimed "
+            "line amount, plus separate payment proofs. Treat each valid bill/receipt/payment proof as Relevant "
+            "even if its amount is only part of the line total."
+        )
     for ln in lines:
         req = _lookup_supporting_requirement(rules, ln.expense_group, ln.expense_subgroup)
         comps = requirement_components(req, ln.amount_including_tax)

@@ -18,7 +18,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,13 +29,23 @@ from pydantic import BaseModel, Field
 from api.auth import create_access_token, get_current_user
 from api.users import authenticate
 from config import BASE_DIR, AppConfig, load_config
-from main import run_verification
+from modules import employee_directory
+from main import (
+    ALL_REPORT_NAME,
+    RUN_REPORT_NAME,
+    TOUR_ALL_REPORT_NAME,
+    TOUR_RUN_REPORT_NAME,
+    run_verification,
+)
+from modules.excel_report import build_report_rows_from_db, generate_verification_report
 from modules.gemini_client import GeminiDocumentClient
 
 logger = logging.getLogger(__name__)
 
-REPORT_FILENAME = "Voucher_Verification_Report.xlsx"  # last run's vouchers only
-ALL_REPORT_FILENAME = "Voucher_Verification_All.xlsx"  # every voucher ever checked
+REPORT_FILENAME = RUN_REPORT_NAME  # last cash run's vouchers only
+ALL_REPORT_FILENAME = ALL_REPORT_NAME  # every cash voucher ever checked
+TOUR_REPORT_FILENAME = TOUR_RUN_REPORT_NAME  # last tour run's vouchers only
+TOUR_ALL_REPORT_FILENAME = TOUR_ALL_REPORT_NAME  # every tour voucher ever checked
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
 
@@ -53,6 +63,13 @@ class RunRequest(BaseModel):
     max_vouchers: int | None = Field(default=None, description="Optional cap, useful for a quick trial run.")
     force_reprocess: bool = Field(default=False, description="Re-verify vouchers even if unchanged.")
     manual_login: bool = Field(default=False, description="Pause in the browser for manual login / OTP.")
+    employee: str | None = Field(
+        default=None, max_length=120,
+        description="Only this employee: ERP code (e.g. 2572) or name as in iERP. Blank = all employees.",
+    )
+    voucher_kind: Literal["cash", "tour"] = Field(
+        default="cash", description="cash = Cash Payment vouchers; tour = Tour Expense vouchers (TA/DA Policy)."
+    )
 
 
 class RunState:
@@ -87,6 +104,8 @@ class RunState:
                 "status": self.status,
                 "from_date": self.from_date,
                 "till_date": self.till_date,
+                "voucher_kind": self.req.voucher_kind,
+                "employee": (self.req.employee or "").strip(),
                 "started_by": self.started_by,
                 "queued_at": self.queued_at,
                 "started_at": self.started_at,
@@ -104,8 +123,10 @@ _runs: dict[str, RunState] = {}
 _waiting: list[str] = []  # run ids in queue order (excludes the running one)
 _active_run_id: str | None = None
 _registry_lock = threading.Lock()
-_queue: "queue.Queue[str]" = queue.Queue()
+_queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
 _worker: threading.Thread | None = None
+_employee_jobs: dict[str, dict[str, Any]] = {}
+_latest_employee_job: str | None = None
 
 
 def _queue_info(state: RunState) -> dict[str, Any]:
@@ -117,7 +138,8 @@ def _queue_info(state: RunState) -> dict[str, Any]:
         "runs_ahead": position - 1 + (1 if active is not None else 0) if position else 0,
         "running_now": (
             {"run_id": active.run_id, "started_by": active.started_by,
-             "from_date": active.from_date, "till_date": active.till_date}
+             "from_date": active.from_date, "till_date": active.till_date,
+             "voucher_kind": active.req.voucher_kind}
             if active is not None and active.run_id != state.run_id
             else None
         ),
@@ -127,6 +149,7 @@ def _queue_info(state: RunState) -> dict[str, Any]:
 def _execute_run(state: RunState) -> None:
     """Run the pipeline for one queued run and record the outcome."""
     req = state.req
+    report_prefix = "Tour_Expense_Verification" if req.voucher_kind == "tour" else "Voucher_Verification"
     try:
         result = run_verification(
             from_date=state.from_date,
@@ -135,7 +158,9 @@ def _execute_run(state: RunState) -> None:
             force_reprocess=req.force_reprocess,
             manual_login=req.manual_login,
             progress=state.log,
-            report_name=f"Voucher_Verification_{state.run_id}.xlsx",
+            report_name=f"{report_prefix}_{state.run_id}.xlsx",
+            voucher_kind=req.voucher_kind,
+            employee=(req.employee or "").strip() or None,
         )
         state.stats = result.get("stats", {})
         state.report_path = result.get("report_path", "")
@@ -153,17 +178,45 @@ def _execute_run(state: RunState) -> None:
         state.finished_at = datetime.now().isoformat(timespec="seconds")
 
 
+def cfg_for_jobs() -> AppConfig:
+    """Config for work running on the queue worker, outside any request."""
+    return load_config()
+
+
+def _execute_employee_refresh(job_id: str) -> None:
+    """Re-read iERP's Name dropdown into the cache the UI's picker reads."""
+    job = _employee_jobs.get(job_id)
+    if job is None:
+        return
+    job["status"] = "running"
+    try:
+        result = employee_directory.refresh_from_erp(cfg_for_jobs(), progress=job["log"])
+        job.update(status="completed", count=result["count"], fetched_at=result["fetched_at"])
+    except Exception as exc:  # noqa: BLE001 - shown to whoever asked for it
+        logger.exception("Employee list refresh %s failed", job_id)
+        job.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+    finally:
+        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+
 def _worker_loop() -> None:
-    """Single worker: takes queued runs strictly in order, one at a time."""
+    """Single worker: one ERP browser session at a time, in queue order.
+
+    Verification runs and employee-list refreshes share it, because both drive
+    the same iERP login.
+    """
     global _active_run_id
     while True:
-        run_id = _queue.get()
+        kind, item_id = _queue.get()
         try:
+            if kind == "employees":
+                _execute_employee_refresh(item_id)
+                continue
             with _registry_lock:
-                state = _runs.get(run_id)
-                if run_id in _waiting:
-                    _waiting.remove(run_id)
-                _active_run_id = run_id
+                state = _runs.get(item_id)
+                if item_id in _waiting:
+                    _waiting.remove(item_id)
+                _active_run_id = item_id
             if state is None:
                 continue
             state.status = "running"
@@ -207,6 +260,34 @@ class LoginRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def environment_report() -> dict[str, Any]:
+    """What this box is actually running. Logged at startup and served by
+    /api/health, so "it works on my laptop" can be checked rather than argued:
+    compare these numbers between the two machines."""
+    import platform
+
+    from importlib.metadata import PackageNotFoundError, version
+
+    def ver(name: str) -> str:
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return "missing"
+
+    c = load_config()
+    return {
+        "python": platform.python_version(),
+        "platform": platform.system(),
+        "playwright": ver("playwright"),
+        "google_genai": ver("google-genai"),
+        "erp_base_url": c.erp.base_url,
+        "erp_headless": c.erp.headless,
+        "erp_navigation_timeout_ms": c.erp.navigation_timeout_ms,
+        "gemini_model": c.gemini.model,
+        "storage_dir": str(c.paths.storage_dir),
+    }
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="Desire Energy - AI Expense Voucher Verification Agent",
@@ -226,6 +307,11 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    try:
+        logger.info("Environment: %s", environment_report())
+    except Exception as exc:  # noqa: BLE001 - never stop the app over a log line
+        logger.warning("Could not read the environment report: %s", exc)
+
     def cfg() -> AppConfig:
         return load_config()
 
@@ -242,7 +328,12 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "active_run_id": _active_run_id, "queued": len(_waiting)}
+        return {
+            "status": "ok",
+            "active_run_id": _active_run_id,
+            "queued": len(_waiting),
+            "environment": environment_report(),
+        }
 
     # ---- signed-in users only ------------------------------------------
 
@@ -257,6 +348,7 @@ def create_app() -> FastAPI:
         """Everything the run screen needs to render before a run starts."""
         c = cfg()
         all_path = c.paths.output_dir / ALL_REPORT_FILENAME
+        tour_all_path = c.paths.output_dir / TOUR_ALL_REPORT_FILENAME
         today = datetime.now()
         return {
             "erp_base_url": c.erp.base_url,
@@ -275,7 +367,57 @@ def create_app() -> FastAPI:
                 if all_path.exists()
                 else ""
             ),
+            "tour_report_available": tour_all_path.exists(),
+            "tour_report_modified": (
+                datetime.fromtimestamp(tour_all_path.stat().st_mtime).isoformat(timespec="seconds")
+                if tour_all_path.exists()
+                else ""
+            ),
         }
+
+    @api.get("/employees")
+    def list_employees() -> dict[str, Any]:
+        """iERP's Name list for the run screen's picker, from the cache.
+
+        Reading it from iERP needs a browser session, so it is never fetched
+        inside a request: every verification run refreshes it for free, and
+        /employees/refresh queues an explicit read.
+        """
+        data = employee_directory.load(cfg())
+        job = _employee_jobs.get(_latest_employee_job or "")
+        return {
+            "employees": data["employees"],
+            "count": data["count"],
+            "fetched_at": data["fetched_at"],
+            "refresh": {k: v for k, v in (job or {}).items() if k != "log"},
+        }
+
+    @api.post("/employees/refresh")
+    def refresh_employees(user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
+        """Queue a re-read of iERP's Name list. Returns at once; poll /employees."""
+        global _latest_employee_job
+        existing = _employee_jobs.get(_latest_employee_job or "")
+        if existing and existing["status"] in ("queued", "running"):
+            return {"job_id": existing["job_id"], "status": existing["status"], "already_running": True}
+
+        job_id = uuid.uuid4().hex[:12]
+        messages: list[str] = []
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "requested_by": user["name"],
+            "queued_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": "",
+            "error": "",
+            "count": 0,
+            "messages": messages,
+            "log": lambda m: (messages.append(m), logger.info("[employees %s] %s", job_id, m))[0],
+        }
+        _employee_jobs[job_id] = job
+        _latest_employee_job = job_id
+        _ensure_worker()
+        _queue.put(("employees", job_id))
+        return {"job_id": job_id, "status": "queued", "already_running": False}
 
     @api.post("/run")
     def start_run(req: RunRequest, user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
@@ -296,9 +438,11 @@ def create_app() -> FastAPI:
         with _registry_lock:
             _runs[run_id] = state
             _waiting.append(run_id)
-        state.log(f"Queued by {state.started_by} for {state.from_date} to {state.till_date}.")
+        kind_label = "Tour Expense" if req.voucher_kind == "tour" else "Cash Payment"
+        who = f" of employee {req.employee.strip()}" if (req.employee or "").strip() else ""
+        state.log(f"Queued by {state.started_by}: {kind_label} vouchers{who}, {state.from_date} to {state.till_date}.")
         _ensure_worker()
-        _queue.put(run_id)
+        _queue.put(("run", run_id))
         snap = state.snapshot()
         return {"run_id": run_id, "status": snap["status"], "queue_position": snap["queue_position"]}
 
@@ -325,15 +469,32 @@ def create_app() -> FastAPI:
         state = _runs.get(run_id)
         if state is None or not state.report_path or not Path(state.report_path).exists():
             raise HTTPException(status_code=404, detail="This run has no report yet.")
-        return FileResponse(path=state.report_path, filename=REPORT_FILENAME, media_type=XLSX)
+        filename = TOUR_REPORT_FILENAME if state.req.voucher_kind == "tour" else REPORT_FILENAME
+        return FileResponse(path=state.report_path, filename=filename, media_type=XLSX)
 
     @api.get("/report/download")
-    def download_report(scope: str = "all") -> FileResponse:
-        """scope=all: every voucher checked so far. scope=run: the most recent run's report."""
-        name = ALL_REPORT_FILENAME if scope == "all" else REPORT_FILENAME
-        report_path: Path = cfg().paths.output_dir / name
+    def download_report(
+        scope: str = "all",
+        voucher_kind: Literal["cash", "tour"] = "cash",
+    ) -> FileResponse:
+        """Separate full-history / latest-run reports for Cash Payment vs Tour Expense."""
+        c = cfg()
+        if voucher_kind == "tour":
+            name = TOUR_ALL_REPORT_FILENAME if scope == "all" else TOUR_REPORT_FILENAME
+        else:
+            name = ALL_REPORT_FILENAME if scope == "all" else REPORT_FILENAME
+        report_path: Path = c.paths.output_dir / name
+        if not report_path.exists() and scope == "all" and c.paths.database_path.exists():
+            rows, att_rows = build_report_rows_from_db(c.paths.database_path, voucher_kind=voucher_kind)
+            if rows:
+                report_path = generate_verification_report(
+                    report_path, rows=rows, attachment_rows=att_rows, voucher_kind=voucher_kind
+                )
         if not report_path.exists():
-            raise HTTPException(status_code=404, detail="No report has been generated yet. Run a verification first.")
+            raise HTTPException(
+                status_code=404,
+                detail=f"No {'Tour Expense' if voucher_kind == 'tour' else 'Cash Payment'} report has been generated yet. Run a verification first.",
+            )
         return FileResponse(path=report_path, filename=name, media_type=XLSX)
 
     @api.get("/gemini/check")

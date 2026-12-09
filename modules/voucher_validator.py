@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import Any
 
 from modules.ai_verifier import AnalyzedAttachment, VoucherEvidenceBundle
 from modules.data_processor import NormalizedVoucherLine
 from modules.duplicate_detector import check_duplicates
+from modules.tour_checks import check_tada
 from modules.master_rules import (
     ExpenseRules,
     SupportingRequirement,
@@ -19,16 +21,16 @@ from modules.master_rules import (
 
 @dataclass
 class CategoryCheck:
-    """Validation result for a single category (A-H)."""
+    """Validation result for a single category (A-I)."""
 
-    status: str  # PASS, FAIL, SUSPECT
+    status: str  # PASS, FAIL, SUSPECT, or N/A (check does not apply to this voucher kind)
     issues: list[str] = field(default_factory=list)
     uncertainties: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ValidationReport:
-    """All 8 deterministic validation category results for one voucher line item."""
+    """Deterministic validation results (checks A-I) for one voucher line item."""
 
     employee_verification: CategoryCheck
     project_verification: CategoryCheck
@@ -38,6 +40,8 @@ class ValidationReport:
     amount_verification: CategoryCheck
     supporting_doc_verification: CategoryCheck
     duplicate_verification: CategoryCheck
+    # I. TA/DA Policy - tour vouchers only; "N/A" for cash payment lines.
+    tada_verification: CategoryCheck = field(default_factory=lambda: CategoryCheck(status="N/A"))
 
     def all_checks(self) -> dict[str, CategoryCheck]:
         return {
@@ -49,6 +53,7 @@ class ValidationReport:
             "amount_verification": self.amount_verification,
             "supporting_doc_verification": self.supporting_doc_verification,
             "duplicate_verification": self.duplicate_verification,
+            "tada_verification": self.tada_verification,
         }
 
 
@@ -98,6 +103,136 @@ def _is_self_declaration_doc(att: AnalyzedAttachment) -> bool:
     g = att.gemini_data or {}
     dt = (g.get("document_type") or "").lower()
     return bool(g.get("has_self_declaration_details")) or "self declaration" in dt or "cash voucher" in dt
+
+
+def _att_is_bill(att: AnalyzedAttachment, allow_req_ticks: bool = False) -> bool:
+    g = att.gemini_data or {}
+    if _is_bill_or_invoice_doc(g.get("document_type") or ""):
+        return True
+    if allow_req_ticks:
+        ticks = " ".join(normalize_label(c) for c in (g.get("satisfies_requirements") or []))
+        if any(w in ticks for w in ("invoice", "ticket", "bill", "receipt", "booking", "voucher")):
+            return True
+    return False
+
+
+def _att_is_payment(att: AnalyzedAttachment, allow_req_ticks: bool = False) -> bool:
+    if _is_payment_proof_doc(att):
+        return True
+    if allow_req_ticks:
+        g = att.gemini_data or {}
+        ticks = " ".join(normalize_label(c) for c in (g.get("satisfies_requirements") or []))
+        if "payment proof" in ticks or "upi" in ticks:
+            return True
+    return False
+
+
+def _attachment_tour_components(att: AnalyzedAttachment) -> set[str]:
+    """Infer which Tour Expense component(s) an attachment belongs to."""
+    g = att.gemini_data or {}
+    ticks = " | ".join(normalize_label(c) for c in (g.get("satisfies_requirements") or []))
+    text = " ".join(
+        str(g.get(k) or "")
+        for k in ("document_type", "merchant_name", "purchased_items_summary", "relevance_note", "approval_evidence")
+    ) + f" {att.original_filename}"
+    low = text.lower()
+
+    tags: set[str] = set()
+    if "food bill" in ticks or re.search(
+        r"\b(restaurant|cafe|dhaba|hotel.*food|bhojanalaya|sweet|bakery|pizza|sandwich|biryani|meal|lunch|dinner|breakfast|food|tea|coffee|zomato|swiggy)\b",
+        low,
+    ):
+        if not re.search(r"\b(uber|ola|rapido|meru|cab|taxi|flight|indigo|train|irctc|lodging|room stay)\b", low):
+            tags.add("food")
+    if "hotel invoice" in ticks or re.search(r"\b(lodging|room|guest house|oyo|airbnb|check-in|checkout|night stay|hotel stay|tariffs?)\b", low):
+        tags.add("lodging")
+    if "travel ticket" in ticks or "booking invoice" in ticks or re.search(
+        r"\b(cab|taxi|uber|ola|rapido|meru|flight|air india|indigo|spicejet|vistara|akasa|train|irctc|railway|bus|volvo|ticket|pnr|ride)\b",
+        low,
+    ):
+        tags.add("public_fare")
+    if "upi payment proof" in ticks or re.search(r"\b(auto|rickshaw|e-rickshaw|tuk)\b", low):
+        tags.add("auto")
+    if "hod approval" in ticks or "personal vehicle" in ticks or re.search(r"\b(petrol|diesel|fuel|odometer|km reading)\b", low):
+        tags.add("personal_vehicle")
+    if "bill receipt" in ticks or re.search(r"\b(toll|fastag|parking)\b", low):
+        tags.add("other")
+    if "cash voucher" in ticks:
+        if re.search(r"\b(food|meal)\b", low):
+            tags.add("food")
+        if re.search(r"\b(auto)\b", low):
+            tags.add("auto")
+    return tags
+
+
+def _select_line_attachments(
+    line: NormalizedVoucherLine,
+    evidence: VoucherEvidenceBundle,
+    voucher_line_count: int,
+) -> tuple[list[AnalyzedAttachment], bool]:
+    """Return (attachments relevant to this line, scoped_mode_active).
+
+    On multi-line Tour Expense vouchers, scope attachments to the line's component
+    (plus untagged payment proofs) so multiple Food bills add up for Food while
+    a Cab line cannot falsely pass using a Food bill.
+    """
+    if getattr(line, "voucher_kind", "") != "Tour Expense" or voucher_line_count <= 1:
+        return evidence.attachments, False
+
+    comp = (getattr(line, "tour", None) or {}).get("component", "")
+    comp_key = "auto" if comp in ("auto_cash", "auto_upi") else comp
+    if not comp_key or comp_key in ("daily_allowance", "unknown"):
+        return evidence.attachments, False
+
+    tagged_per_att = [(att, _attachment_tour_components(att)) for att in evidence.attachments]
+    if not any(tags for _, tags in tagged_per_att):
+        return evidence.attachments, False
+
+    matched: list[AnalyzedAttachment] = []
+    for att, tags in tagged_per_att:
+        if comp_key in tags:
+            matched.append(att)
+        elif not tags and _att_is_payment(att, allow_req_ticks=True):
+            matched.append(att)
+
+    return matched, True
+
+
+def _deduped_bill_and_pay_amounts(
+    bill_amounts: list[float],
+    pay_amounts: list[float],
+    all_amounts: list[float],
+    tol: float,
+) -> list[float]:
+    """Avoid double-counting when a bill and its matching payment screenshot show the same amount."""
+    if not bill_amounts or not pay_amounts:
+        return all_amounts
+    remaining_bills = list(bill_amounts)
+    deduped = list(bill_amounts)
+    for p in pay_amounts:
+        idx = next((i for i, b in enumerate(remaining_bills) if abs(b - p) <= tol), None)
+        if idx is not None:
+            remaining_bills.pop(idx)
+        else:
+            deduped.append(p)
+    # Include any amounts that were neither bill nor payment
+    return deduped
+
+
+def _subset_sum_matches(amounts: list[float], target: float, tol: float) -> bool:
+    """Return True if any non-empty subset of amounts sums to target within tol."""
+    if not amounts or len(amounts) > 15:
+        return False
+    sums = {0.0}
+    for a in amounts:
+        next_sums = set(sums)
+        for s in sums:
+            cand = round(s + a, 2)
+            if abs(cand - target) <= tol:
+                return True
+            next_sums.add(cand)
+        sums = next_sums
+    return False
 
 
 def _lookup_supporting_requirement(
@@ -283,12 +418,18 @@ def validate_voucher_line(
     else:
         claimed_amt = line.amount_including_tax
 
+    line_req = _lookup_supporting_requirement(rules, line.expense_group, line.expense_subgroup)
+    no_exemptions = bool(getattr(line_req, "no_exemptions", False))
+    scoped_atts, scoped_mode = _select_line_attachments(line, evidence, voucher_line_count)
+
     # Check cash > 2000 rule & GST invoice requirement
     gst_claimed = (line.cgst_amt + line.sgst_amt + line.igst_amt) > 0
     extracted_amounts: list[float] = []
+    bill_amounts: list[float] = []
+    pay_amounts: list[float] = []
     has_valid_gst_invoice = False
 
-    for att in evidence.attachments:
+    for att in scoped_atts:
         g = att.gemini_data or {}
         if att.gemini_status not in {"SUCCESS", "CACHED"}:
             continue
@@ -298,10 +439,17 @@ def validate_voucher_line(
                 f"Cash payment over INR {rules.max_cash_payment:,.0f} is prohibited by policy (payment method shown: Cash)."
             )
         if g.get("extracted_amount") is not None:
-            extracted_amounts.append(float(g["extracted_amount"]))
+            val = float(g["extracted_amount"])
+            extracted_amounts.append(val)
+            if _att_is_bill(att, allow_req_ticks=no_exemptions):
+                bill_amounts.append(val)
+            if _att_is_payment(att, allow_req_ticks=no_exemptions):
+                pay_amounts.append(val)
         if g.get("gstin_supplier") and (g.get("gst_amount") or g.get("cgst_amount") or g.get("igst_amount")):
             has_valid_gst_invoice = True
-            if not g.get("gstin_buyer"):
+            # Tour vouchers claim no GST, so a restaurant or hotel B2C bill without
+            # the company GSTN is normal there and not worth a manual review.
+            if not g.get("gstin_buyer") and (gst_claimed or getattr(line, "voucher_kind", "") != "Tour Expense"):
                 amt_uncertainties.append(
                     f"GST invoice '{att.original_filename}' does not clearly show Desire Energy company GSTN."
                 )
@@ -314,19 +462,43 @@ def validate_voucher_line(
                 "ERP voucher claims GST component, but no valid GST tax invoice with supplier GSTIN was verified."
             )
 
-    if evidence.attachments and any(att.gemini_status in {"SUCCESS", "CACHED"} for att in evidence.attachments):
-        if not extracted_amounts:
+    allowance_only = line_req is not None and not line_req.bill_required and not line_req.payment_proof_required
+    if (
+        not allowance_only
+        and evidence.attachments
+        and any(att.gemini_status in {"SUCCESS", "CACHED"} for att in evidence.attachments)
+    ):
+        if scoped_mode and not scoped_atts:
+            amt_issues.append(
+                f"Amount mismatch: ERP claimed INR {claimed_amt:,.2f} for {line.expense_subgroup}, "
+                "but no supporting document matching this expense type was found."
+            )
+        elif not extracted_amounts:
             amt_uncertainties.append("Supporting document amount could not be extracted.")
         else:
-            # For single-line vouchers, compare against line claimed_amt; for multi-line, allow either line match or voucher total match
             tol = rules.rounding_tolerance
+            deduped_amounts = _deduped_bill_and_pay_amounts(bill_amounts, pay_amounts, extracted_amounts, tol)
             matches_line = any(abs(a - claimed_amt) <= tol for a in extracted_amounts)
-            matches_sum_of_docs = abs(sum(extracted_amounts) - claimed_amt) <= tol
+            matches_sum_bills = bool(bill_amounts) and abs(sum(bill_amounts) - claimed_amt) <= tol
+            matches_sum_pays = bool(pay_amounts) and abs(sum(pay_amounts) - claimed_amt) <= tol
+            matches_sum_deduped = abs(sum(deduped_amounts) - claimed_amt) <= tol
+            matches_subset = (
+                (voucher_line_count > 1 and _subset_sum_matches(deduped_amounts, claimed_amt, tol))
+                or (bool(bill_amounts) and _subset_sum_matches(bill_amounts, claimed_amt, tol))
+            )
             matches_voucher_total = voucher_line_count > 1 and (
                 any(abs(a - line.voucher_total_amount) <= tol for a in extracted_amounts)
+                or abs(sum(deduped_amounts) - line.voucher_total_amount) <= tol
                 or abs(sum(extracted_amounts) - line.voucher_total_amount) <= tol
             )
-            if not (matches_line or matches_sum_of_docs or matches_voucher_total):
+            if not (
+                matches_line
+                or matches_sum_bills
+                or matches_sum_pays
+                or matches_sum_deduped
+                or matches_subset
+                or matches_voucher_total
+            ):
                 amt_issues.append(
                     f"Amount mismatch: ERP claimed INR {claimed_amt:,.2f} (voucher total INR {line.voucher_total_amount:,.2f}) vs extracted document amount(s) {extracted_amounts}."
                 )
@@ -340,7 +512,7 @@ def validate_voucher_line(
     # G. Supporting Document Verification
     doc_issues: list[str] = []
     doc_uncertainties: list[str] = []
-    req = _lookup_supporting_requirement(rules, line.expense_group, line.expense_subgroup)
+    req = line_req
     mandatory = req.mandatory if req is not None else True
     bill_required = req.bill_required if req is not None else True
     pay_required = req.payment_proof_required if req is not None else (line.amount_including_tax > rules.max_cash_payment)
@@ -349,8 +521,15 @@ def validate_voucher_line(
         if mandatory:
             req_desc = req.required_document_type if req else "supporting invoice/receipt"
             doc_issues.append(f"Missing mandatory supporting document(s): {req_desc}.")
-        else:
+        elif req is None or req.required_document_type:
             doc_uncertainties.append("No supporting document attached (optional under configured policy).")
+    elif scoped_mode and not scoped_atts:
+        if mandatory and (bill_required or pay_required):
+            req_desc = req.required_document_type if req else "supporting invoice/receipt"
+            doc_issues.append(
+                f"No bill / ticket found for this {line.expense_subgroup.lower()} claim "
+                f"(TA/DA Policy: {req_desc})."
+            )
     else:
         for err in evidence.technical_errors:
             doc_uncertainties.append(f"Document processing issue: {err}")
@@ -365,7 +544,7 @@ def validate_voucher_line(
         satisfied_components: set[str] = set()
         ai_read_ok = 0
 
-        for att in evidence.attachments:
+        for att in scoped_atts:
             if not att.is_supported or not att.is_readable:
                 doc_uncertainties.append(
                     f"Supporting document '{att.original_filename}' is unreadable or unsupported."
@@ -392,7 +571,8 @@ def validate_voucher_line(
             if _is_bill_or_invoice_doc(doc_type):
                 has_bill = True
                 if (
-                    line.amount_including_tax <= rules.invoice_without_payment_proof_max
+                    not no_exemptions
+                    and line.amount_including_tax <= rules.invoice_without_payment_proof_max
                     and (g.get("has_seal_or_signature") or g.get("is_e_invoice"))
                 ):
                     has_proper_sealed_invoice_le_5000 = True
@@ -402,7 +582,11 @@ def validate_voucher_line(
                 if not (g.get("transaction_reference") or "").strip():
                     unclear_upi_ref = True
 
-            if _is_self_declaration_doc(att) and line.amount_including_tax <= rules.self_declaration_max:
+            if (
+                not no_exemptions
+                and _is_self_declaration_doc(att)
+                and line.amount_including_tax <= rules.self_declaration_max
+            ):
                 has_self_decl_le_500 = True
 
             if (g.get("merchant_name") or "").strip() or (g.get("upi_id_or_payee") or "").strip():
@@ -422,10 +606,25 @@ def validate_voucher_line(
                 satisfied_components.add(normalize_label(comp))
             ai_read_ok += 1
 
+        if no_exemptions and satisfied_components:
+            # Tour lines: TADA asks for "proof of online booking and payment", which an
+            # app ride receipt (Uber/Ola) is, even though it is neither a GST invoice
+            # nor a UPI screenshot. Gemini's per-requirement ticks count as evidence.
+            ticks = " ".join(satisfied_components)
+            if any(w in ticks for w in ("invoice", "ticket", "bill", "receipt", "booking", "voucher")):
+                has_bill = True
+            if "payment proof" in ticks or "upi" in ticks:
+                has_payment_proof = True
+
         if any_readable_ai:
             if bill_required and not has_bill and not has_self_decl_le_500:
                 if has_payment_proof and not pay_required:
                     pass
+                elif no_exemptions:
+                    doc_issues.append(
+                        f"No bill / ticket found for this {line.expense_subgroup.lower()} claim "
+                        f"(TA/DA Policy: {req.required_document_type if req else 'bill'})."
+                    )
                 else:
                     doc_issues.append(
                         f"Missing mandatory bill/invoice (or complete self-declaration for <= INR {rules.self_declaration_max:,.0f})."
@@ -435,10 +634,16 @@ def validate_voucher_line(
             effective_pay_required = pay_required and not has_proper_sealed_invoice_le_5000 and not has_self_decl_le_500
             if line.amount_including_tax > rules.max_cash_payment and not has_proper_sealed_invoice_le_5000:
                 effective_pay_required = True
+            if no_exemptions:
+                # Tour lines (TADA 6b): payment proof exactly where the policy asks
+                # for it - always for bills, never for allowances like DA or per-km.
+                effective_pay_required = pay_required
 
             if effective_pay_required and not has_payment_proof:
                 doc_issues.append(
-                    "Missing mandatory digital payment proof / UPI screenshot (payment > INR 2,000 or required by Annexure 1 without sealed invoice <= INR 5,000)."
+                    "Missing payment proof: TA/DA Policy 6b makes payment proof mandatory for every tour bill."
+                    if no_exemptions
+                    else "Missing mandatory digital payment proof / UPI screenshot (payment > INR 2,000 or required by Annexure 1 without sealed invoice <= INR 5,000)."
                 )
 
             if not merchant_identified:
@@ -451,7 +656,7 @@ def validate_voucher_line(
         # sealed-invoice <= INR 5,000 exemption; bills are skipped when a valid
         # self-declaration <= INR 500 stands in for them.
         if ai_read_ok:
-            unread = len(evidence.attachments) - ai_read_ok
+            unread = len(scoped_atts) - ai_read_ok
             for comp in requirement_components(req, line.amount_including_tax):
                 low = comp.lower()
                 if low.strip() == "payment proof":
@@ -497,4 +702,5 @@ def validate_voucher_line(
         amount_verification=amt_check,
         supporting_doc_verification=doc_check,
         duplicate_verification=dup_check,
+        tada_verification=check_tada(line, getattr(rules, "tada", None)),
     )

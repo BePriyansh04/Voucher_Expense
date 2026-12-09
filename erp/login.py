@@ -7,7 +7,14 @@ import time
 from typing import Any
 
 from config import AppConfig
-from erp.erp_client import ERPLoginError, capture_dom_inventory, find_first_visible_locator
+from erp.erp_client import (
+    ERPLoginError,
+    capture_dom_inventory,
+    click_and_navigate,
+    click_postback,
+    describe_page,
+    find_first_visible_locator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +155,41 @@ def _fill_text_or_select(page: Any, candidates: list[str], value: str, field_lab
     return True
 
 
+def _left_login_page(page: Any, timeout_ms: int) -> bool:
+    """Did the Sign In postback actually take us off Login.aspx?
+
+    iERP answers the post with a page that *then* redirects by script, so the
+    move happens in two steps and a single look at the URL can land between
+    them - reporting a failed login while the user is being signed in. So poll
+    until the page has moved or the budget runs out.
+
+    It returns as soon as either is true, so a generous budget costs nothing on
+    a healthy login; a genuine rejection (iERP prints "Login Error: ...") is
+    reported at once rather than waited out.
+
+    Nothing here may raise: a settle that never goes quiet is not a failed login.
+    """
+    deadline = time.monotonic() + max(timeout_ms, 1000) / 1000
+    while True:
+        try:
+            if "login.aspx" not in page.url.lower():
+                return True
+            if _login_error_text(page):
+                return False
+        except Exception:  # noqa: BLE001 - mid-navigation; look again
+            pass
+        if time.monotonic() >= deadline:
+            break
+        try:
+            page.wait_for_timeout(250)
+        except Exception:  # noqa: BLE001
+            break
+    try:
+        return "login.aspx" not in page.url.lower()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def login_to_erp(
     page: Any,
     cfg: AppConfig,
@@ -203,34 +245,44 @@ def login_to_erp(
                 f"Could not locate username/password fields on Login.aspx. Inspect {dump}."
             )
 
-        # Last check right before submitting: if anything cleared the fields,
-        # type them again rather than submit an empty password.
-        for attempt in range(3):
-            if _field_value(page, _USER_SELECTORS) and _field_value(page, _PASSWORD_SELECTORS):
+        # iERP answers "Missing Password" if anything empties the box between
+        # typing and submitting (a page script or late postback). Check just before
+        # the click, and if iERP still reports a missing password, type it again
+        # and submit once more. A wrong password is never retried.
+        nav_timeout = cfg.erp.navigation_timeout_ms
+        for submit_try in range(2):
+            page.wait_for_timeout(400)  # let any late page script run first
+            for attempt in range(3):
+                if _field_value(page, _USER_SELECTORS) and _field_value(page, _PASSWORD_SELECTORS):
+                    break
+                logger.warning("Login fields were cleared by the page; re-entering (attempt %d).", attempt + 1)
+                _settle(page)
+                _fill_text_or_select(page, _USER_SELECTORS, cfg.erp.username, "Username")
+                _fill_text_or_select(page, _PASSWORD_SELECTORS, cfg.erp.password, "Password")
+                page.wait_for_timeout(400)
+
+            sign_in = find_first_visible_locator(page, _SIGN_IN_SELECTORS, timeout_ms=3000)
+            if sign_in is None:
+                dump = capture_dom_inventory(page, "login_button_missing", cfg.paths.logs_dir)
+                raise ERPLoginError(f"Could not locate Sign In button. Inspect {dump}.")
+
+            click_postback(sign_in, "the Sign In button", timeout_ms=min(nav_timeout, 20000))
+            if _left_login_page(page, nav_timeout):
                 break
-            logger.warning("Login fields were cleared by the page; re-entering (attempt %d).", attempt + 1)
-            _settle(page)
-            _fill_text_or_select(page, _USER_SELECTORS, cfg.erp.username, "Username")
-            _fill_text_or_select(page, _PASSWORD_SELECTORS, cfg.erp.password, "Password")
-
-        sign_in = find_first_visible_locator(page, _SIGN_IN_SELECTORS, timeout_ms=3000)
-        if sign_in is None:
-            dump = capture_dom_inventory(page, "login_button_missing", cfg.paths.logs_dir)
-            raise ERPLoginError(f"Could not locate Sign In button. Inspect {dump}.")
-
-        sign_in.click()
-        try:
-            page.wait_for_url(lambda url: "login.aspx" not in url.lower(), timeout=cfg.erp.navigation_timeout_ms)
-        except Exception:  # noqa: BLE001 - still on Login.aspx; reported below
-            pass
-        page.wait_for_load_state("networkidle")
-
-        if "login.aspx" in page.url.lower():
-            dump = capture_dom_inventory(page, "login_rejected", cfg.paths.logs_dir)
             said = _login_error_text(page)
+            if submit_try == 0 and "missing password" in said.lower():
+                logger.warning("iERP reported 'Missing Password'; re-entering and submitting once more.")
+                _settle(page)
+                _fill_text_or_select(page, _USER_SELECTORS, cfg.erp.username, "Username")
+                _fill_text_or_select(page, _PASSWORD_SELECTORS, cfg.erp.password, "Password")
+                nav_timeout = min(nav_timeout, 15000)
+                continue
+            dump = capture_dom_inventory(page, "login_rejected", cfg.paths.logs_dir)
             raise ERPLoginError(
-                (f"iERP rejected the login: {said}. " if said else "Login remained on Login.aspx. ")
-                + f"Verify ERP_USERNAME / ERP_PASSWORD / company / year. Inspect {dump}."
+                (f"iERP rejected the login: {said}. " if said else
+                 f"Login did not leave Login.aspx; the browser is on {describe_page(page)}. ")
+                + f"Verify ERP_USERNAME / ERP_PASSWORD / company / year, and that iERP is reachable "
+                  f"from this server. Inspect {dump}."
             )
 
     logger.info("Login succeeded. Current URL: %s", page.url)
@@ -250,8 +302,11 @@ def login_to_erp(
             timeout_ms=5000,
         )
         if finance_tile is not None:
-            finance_tile.click()
-            page.wait_for_load_state("networkidle")
+            click_and_navigate(page, finance_tile, "the Finance tile", cfg.erp.navigation_timeout_ms)
+            if "Dashboard.aspx" in page.url:
+                # The tile did not take us anywhere; the module URL always works.
+                logger.warning("Finance tile did not navigate; opening %s directly.", cfg.erp.finance_default_url)
+                page.goto(cfg.erp.finance_default_url, wait_until="networkidle")
             logger.info("Opened Finance module: %s", page.url)
         else:
             logger.warning(

@@ -191,6 +191,9 @@ class SupportingRequirement:
     payment_proof_required: bool
     bill_required: bool
     additional_instructions: str
+    # True for tour lines: no sealed-invoice / self-declaration exemptions
+    # (TADA 6b: payment proof is mandatory in all cases).
+    no_exemptions: bool = False
 
 
 _CONDITIONAL_APPROVAL_RE = re.compile(
@@ -245,6 +248,8 @@ class ExpenseRules:
     partial_payment_allowed: bool = False
     split_payment_allowed: bool = False
     team_allowed_groups: dict[str, set[str]] = field(default_factory=dict)
+    # TA/DA Policy limits for tour vouchers (modules.tada_rules.TADARules), if loaded.
+    tada: Any = None
 
 
 def _style_sheet(ws: Any, headers: list[str], rows: list[list[Any]]) -> None:

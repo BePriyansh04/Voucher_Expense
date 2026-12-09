@@ -15,6 +15,11 @@ from bs4 import BeautifulSoup
 
 from config import AppConfig
 from erp.erp_client import (
+    click_and_navigate,
+    describe_page,
+    click_postback,
+    wait_for_url_contains,
+    wait_visible,
     ERPNavigationError,
     capture_dom_inventory,
     find_first_visible_locator,
@@ -465,6 +470,9 @@ def parse_voucher_detail_html(
     return record
 
 
+_EDIT_LINK_SELECTOR = "a[href*='CashPayVouchers.aspx']"
+
+
 def navigate_to_cash_pay_vouchers(page: Any, cfg: AppConfig, inspect_dom: bool = False) -> None:
     """Open the Cash Payment voucher list the way a user does.
 
@@ -501,8 +509,8 @@ def navigate_to_cash_pay_vouchers(page: Any, cfg: AppConfig, inspect_dom: bool =
         raise ERPNavigationError(
             f"Could not find the ACCOUNT ENTRY menu on {page.url}. Inspect {dump}."
         )
-    account_entry.click()
-    page.wait_for_timeout(600)
+    click_postback(account_entry, "the ACCOUNT ENTRY menu", timeout_ms=cfg.erp.navigation_timeout_ms)
+    wait_visible(page, "a:text-is('Cash Payment'), a:has-text('Cash Payment')", 10000)
 
     # 2. Expand Cash Payment to reveal New / Edit / PENDING FROM ... items.
     cash_payment = find_first_visible_locator(
@@ -519,29 +527,35 @@ def navigate_to_cash_pay_vouchers(page: Any, cfg: AppConfig, inspect_dom: bool =
         raise ERPNavigationError(
             f"Could not find the 'Cash Payment' menu under ACCOUNT ENTRY. Inspect {dump}."
         )
-    cash_payment.click()
-    page.wait_for_timeout(600)
+    click_postback(cash_payment, "the Cash Payment menu", timeout_ms=cfg.erp.navigation_timeout_ms)
+    # The submenu link sits in the DOM even while collapsed, so wait for it to
+    # be ON SCREEN. Clicking a hidden link just burns the click's whole timeout.
+    if not wait_visible(page, _EDIT_LINK_SELECTOR, 10000):
+        logger.warning("Cash Payment submenu did not open; expanding it again.")
+        click_postback(cash_payment, "the Cash Payment menu", timeout_ms=cfg.erp.navigation_timeout_ms)
+        wait_visible(page, _EDIT_LINK_SELECTOR, 10000)
 
     # 3. Click the submenu entry that actually points at CashPayVouchers.aspx.
     #    Matching on href rather than the word "Edit" keeps this working if the
     #    label is ever renamed.
-    edit_link = page.locator("a[href*='CashPayVouchers.aspx']").first
+    edit_link = page.locator(_EDIT_LINK_SELECTOR).first
     try:
         if edit_link.count() == 0:
             edit_link = page.locator("a:text-is('Edit')").first
-        edit_link.click()
+        click_and_navigate(page, edit_link, "Cash Payment > Edit", cfg.erp.navigation_timeout_ms)
     except Exception as exc:
         dump = capture_dom_inventory(page, "cash_payment_edit_missing", cfg.paths.logs_dir)
         raise ERPNavigationError(
             f"Could not click Cash Payment > Edit ({exc}). Inspect {dump}."
         ) from exc
 
-    page.wait_for_load_state("networkidle")
-
-    if "CashPayVouchers.aspx" not in page.url:
+    # Poll rather than glance: when iERP is slow the click returns before the
+    # new page is there, and a single check would call a working run a failure.
+    if not wait_for_url_contains(page, "CashPayVouchers.aspx", cfg.erp.navigation_timeout_ms):
         dump = capture_dom_inventory(page, "cash_pay_vouchers_not_reached", cfg.paths.logs_dir)
         raise ERPNavigationError(
-            f"Expected CashPayVouchers.aspx but landed on {page.url}. Inspect {dump}."
+            f"Expected CashPayVouchers.aspx but landed on {describe_page(page)}. "
+            f"iERP may be slow or unreachable from this machine. Inspect {dump}."
         )
 
     if "cannot be found" in page.title().lower():
@@ -576,6 +590,101 @@ def _set_filter_date(page: Any, label_pattern: str, date_str: str) -> bool:
     return False
 
 
+def match_employee_option(options: list[tuple[str, str]], wanted: str) -> tuple[str, str] | None:
+    """Pick one entry of iERP's Name/EmpId dropdown ("ABHISHEK GAUTAM - 2572").
+
+    `wanted` may be the ERP code ("2572"), the full option text, or the name.
+    Code is matched exactly; a name must match exactly (case/space-insensitive)
+    or be contained in exactly one option. Returns (value, text) or None.
+    """
+    w = " ".join((wanted or "").split()).lower()
+    if not w:
+        return None
+    real = [(v, " ".join(t.split())) for v, t in options if t.strip().lower().strip("<> ") not in ("all", "select", "")]
+
+    def code_of(text: str) -> str:
+        m = re.search(r"-\s*(\d+)\s*$", text)
+        return m.group(1) if m else ""
+
+    if w.isdigit():
+        hits = [o for o in real if code_of(o[1]) == w]
+        return hits[0] if len(hits) == 1 else None
+    exact = [o for o in real if o[1].lower() == w or re.sub(r"\s*-\s*\d+$", "", o[1]).lower() == w]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [o for o in real if w in o[1].lower()]
+    return partial[0] if len(partial) == 1 else None
+
+
+_EMP_OPTIONS_JS = "el => Array.from(el.options).map(o => [o.value, o.text.trim()])"
+
+
+def read_employee_options(page: Any) -> list[tuple[str, str]]:
+    """Every entry of the list page's Name dropdown (ddlEmpId), as (value, text).
+    Empty when the page has no such filter."""
+    emp = page.locator("select[id$='ddlEmpId']").first
+    if not emp.count():
+        return []
+    return [tuple(o) for o in emp.evaluate(_EMP_OPTIONS_JS)]
+
+
+def _no_single_match_message(options: list[tuple[str, str]], wanted: str) -> str:
+    """Explain why `wanted` did not pick exactly one person, listing the people
+    who actually look like it. Several staff share a name (iERP has two
+    "ABHISHEK VERMA"), so the namesakes must be shown before any looser match -
+    they are what the user has to tell apart, using the code after the name.
+    """
+    w = " ".join((wanted or "").split()).lower()
+    real = [" ".join(t.split()) for _, t in options if t.strip().lower().strip("<> ") not in ("all", "select", "")]
+    same_name = [t for t in real if w and w in t.lower()]
+    if len(same_name) > 1:
+        return (
+            f"'{wanted}' matches {len(same_name)} people in iERP's Name list: {', '.join(same_name)}. "
+            "Enter the ERP code (the number after the name) to pick one."
+        )
+    looser = [t for t in real if t not in same_name and any(p in t.lower() for p in w.split() if len(p) > 2)]
+    near = (same_name + looser)[:8]
+    return (
+        f"Employee '{wanted}' was not found in iERP's Name list. "
+        + (f"Close matches: {', '.join(near)}. " if near else "")
+        + "Enter the ERP code (the number after the name), e.g. 2572."
+    )
+
+
+def select_employee(page: Any, cfg: AppConfig, employee: str | None) -> str:
+    """Set the list page's employee dropdown (ddlEmpId): <ALL> when `employee` is
+    blank, else the one matching employee. Returns the chosen option text.
+    Raises ERPNavigationError listing close matches if none/several match."""
+    emp = page.locator("select[id$='ddlEmpId']").first
+    if not emp.count():
+        if employee:
+            dump = capture_dom_inventory(page, "employee_filter_missing", cfg.paths.logs_dir)
+            raise ERPNavigationError(f"Employee filter not found on {page.url}. Inspect {dump}.")
+        return ""
+    options = [tuple(o) for o in emp.evaluate(_EMP_OPTIONS_JS)]
+    # Keep the UI's dropdown current for free: this is the same list iERP shows,
+    # already loaded. A cache failure must never stop a verification run.
+    try:
+        from modules.employee_directory import save as _cache_employees
+
+        _cache_employees(cfg, options)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not cache the employee list: %s", exc)
+
+    if employee and employee.strip():
+        hit = match_employee_option(options, employee)
+        if hit is None:
+            raise ERPNavigationError(_no_single_match_message(options, employee))
+        value, text = hit
+    else:
+        value, text = options[0] if options else ("", "")
+    if emp.input_value() != value:
+        emp.select_option(value=value)
+        page.wait_for_load_state("networkidle")
+    logger.info("Employee filter: %s", text or "<ALL>")
+    return text
+
+
 def filter_vouchers(
     page: Any,
     cfg: AppConfig,
@@ -583,6 +692,7 @@ def filter_vouchers(
     till_date: str | None = None,
     voucher_no: str | None = None,
     inspect_dom: bool = False,
+    employee: str | None = None,
 ) -> list[VoucherSummary]:
     """Filter CashPayVouchers.aspx with Export to Excel unchecked and parse grid results."""
     navigate_to_cash_pay_vouchers(page, cfg, inspect_dom=inspect_dom)
@@ -597,6 +707,8 @@ def filter_vouchers(
             export_cb.uncheck()
     except Exception:
         pass
+
+    select_employee(page, cfg, employee)
 
     if from_date:
         if not _set_filter_date(page, "Date (From)", from_date):
@@ -625,8 +737,7 @@ def filter_vouchers(
         dump = capture_dom_inventory(page, "filter_button_missing", cfg.paths.logs_dir)
         raise ERPNavigationError(f"Could not find Filter button on CashPayVouchers.aspx. Inspect {dump}.")
 
-    filter_btn.click()
-    page.wait_for_load_state("networkidle")
+    click_and_navigate(page, filter_btn, "the Filter button", cfg.erp.navigation_timeout_ms)
 
     if inspect_dom:
         capture_dom_inventory(page, "cash_pay_vouchers_filtered", cfg.paths.logs_dir)
@@ -676,7 +787,9 @@ def fetch_single_voucher_detail(
     return record
 
 
-def _wait_for_grid_change(page: Any, before_ids: list[str], timeout_ms: int) -> list[VoucherSummary] | None:
+def _wait_for_grid_change(
+    page: Any, before_ids: list[str], timeout_ms: int, list_parser: Any = None
+) -> list[VoucherSummary] | None:
     """After clicking a pager link, wait until the grid shows different rows.
 
     The pager fires an ASP.NET __doPostBack. Reading the HTML straight after the
@@ -688,7 +801,7 @@ def _wait_for_grid_change(page: Any, before_ids: list[str], timeout_ms: int) -> 
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         try:
-            rows = parse_voucher_list_html(read_stable_content(page), base_url=page.url)
+            rows = (list_parser or parse_voucher_list_html)(read_stable_content(page), base_url=page.url)
         except Exception:  # noqa: BLE001 - page mid-navigation; try again
             rows = None
         if rows is not None and [r.voucher_id for r in rows] != before_ids:
@@ -744,8 +857,15 @@ def fetch_vouchers_bulk(
     inspect_dom: bool = False,
     progress: Any = None,
     fetch_details: bool = True,
+    filter_fn: Any = None,
+    list_parser: Any = None,
+    employee: str | None = None,
 ) -> tuple[list[VoucherSummary], list[tuple[VoucherRecord, str]]]:
     """Retrieve paginated voucher summaries and individual VoucherRecords with error isolation.
+
+    `filter_fn` / `list_parser` select the voucher kind: the defaults are the Cash
+    Payment page; tour vouchers pass erp.fetch_tour_vouchers' equivalents. Both
+    grids are ASP.NET GridViews with the same pager, so paging is shared.
 
     Returns:
         (summaries, [(voucher_record, error_message), ...])
@@ -753,12 +873,14 @@ def fetch_vouchers_bulk(
     all_summaries: list[VoucherSummary] = []
     seen_ids: set[str] = set()
 
-    initial_summaries = filter_vouchers(
+    parse_list = list_parser or parse_voucher_list_html
+    initial_summaries = (filter_fn or filter_vouchers)(
         page,
         cfg,
         from_date=from_date,
         till_date=till_date,
         inspect_dom=inspect_dom,
+        employee=employee,
     )
     for item in initial_summaries:
         if item.voucher_id not in seen_ids:
@@ -793,9 +915,11 @@ def fetch_vouchers_bulk(
             break
 
         logger.info("Navigating to voucher list page %d", next_page_num)
-        before_ids = [s.voucher_id for s in parse_voucher_list_html(read_stable_content(page), base_url=page.url)]
-        next_link.click()
-        page_summaries = _wait_for_grid_change(page, before_ids, min(cfg.erp.navigation_timeout_ms, 20000))
+        before_ids = [s.voucher_id for s in parse_list(read_stable_content(page), base_url=page.url)]
+        click_postback(next_link, f"voucher list page {next_page_num}", timeout_ms=cfg.erp.navigation_timeout_ms)
+        page_summaries = _wait_for_grid_change(
+            page, before_ids, min(cfg.erp.navigation_timeout_ms, 20000), list_parser=parse_list
+        )
         if page_summaries is None:
             logger.warning("Voucher list page %d did not load in time; stopping pagination.", next_page_num)
             break

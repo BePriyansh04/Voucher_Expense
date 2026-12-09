@@ -177,9 +177,16 @@ def load_config(
         year=os.getenv("ERP_YEAR", "2026-27"),
         date_format=erp_raw.get("date_format", "%d-%b-%Y"),
         headless=_parse_bool(os.getenv("ERP_HEADLESS"), bool(erp_raw.get("headless", False))),
-        slow_mo_ms=int(erp_raw.get("slow_mo_ms", 150)),
-        navigation_timeout_ms=int(erp_raw.get("navigation_timeout_ms", 45000)),
-        download_timeout_ms=int(erp_raw.get("download_timeout_ms", 45000)),
+        slow_mo_ms=int(os.getenv("ERP_SLOW_MO_MS") or erp_raw.get("slow_mo_ms", 150)),
+        # Overridable per environment: a server reaching iERP over the internet
+        # is slower than a laptop on the office network, and a timeout that is
+        # comfortable locally can expire in production.
+        navigation_timeout_ms=int(
+            os.getenv("ERP_NAVIGATION_TIMEOUT_MS") or erp_raw.get("navigation_timeout_ms", 45000)
+        ),
+        download_timeout_ms=int(
+            os.getenv("ERP_DOWNLOAD_TIMEOUT_MS") or erp_raw.get("download_timeout_ms", 45000)
+        ),
     )
 
     storage_override = os.getenv("STORAGE_DIR", "").strip()

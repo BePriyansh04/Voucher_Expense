@@ -14,6 +14,7 @@ from config import AppConfig, load_config, setup_logging
 from database.database import VoucherDatabase, compute_dict_hash
 from erp.erp_client import ERPError, erp_browser_session
 from erp.fetch_attachments import DownloadedAttachment, download_voucher_attachments
+from erp.fetch_tour_vouchers import fetch_tour_detail_isolated, filter_tour_vouchers, parse_tour_list_html
 from erp.fetch_vouchers import VoucherRecord, fetch_voucher_detail_isolated, fetch_vouchers_bulk
 from erp.login import login_to_erp
 from modules.ai_verifier import (
@@ -25,6 +26,10 @@ from modules.ai_verifier import (
 )
 from modules.gemini_client import GeminiDocumentClient
 from modules.data_processor import NormalizedVoucherLine, load_erp_export_rows, normalize_voucher_record
+from modules.tada_rules import load_tada_rules, register_tour_rules
+from modules.tour_processor import normalize_tour_record
+
+TADA_MASTER_NAME = "TADA_Rules_Master.xlsx"
 from modules.decision_engine import decide_voucher_line
 from modules.excel_report import build_report_rows_from_db, generate_verification_report
 from modules.master_rules import ExpenseRules, create_master_rules_workbook, load_expense_rules
@@ -35,7 +40,7 @@ logger = logging.getLogger(__name__)
 # Bump whenever parsing, validation or decision logic changes. It is part of the
 # incremental hash, so a logic change reprocesses affected lines on the next run
 # without anyone having to remember --force-reprocess (spec section 13.5).
-ENGINE_VERSION = "2"
+ENGINE_VERSION = "3"
 
 
 def engine_version(rules: ExpenseRules, cfg: AppConfig) -> str:
@@ -51,6 +56,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--from-date", help="Start date in dd-MMM-yyyy (default: 7 days ago).")
     parser.add_argument("--till-date", help="End date in dd-MMM-yyyy (default: today).")
     parser.add_argument("--max-vouchers", type=int, default=None, help="Optional cap on vouchers per run.")
+    parser.add_argument(
+        "--employee",
+        default=None,
+        help="Only this employee's vouchers: ERP code (e.g. 2572) or name as in iERP's Name list.",
+    )
+    parser.add_argument(
+        "--voucher-kind",
+        choices=["cash", "tour"],
+        default="cash",
+        help="cash = Cash Payment vouchers; tour = Tour Expense vouchers (TA/DA Policy).",
+    )
     parser.add_argument("--force-reprocess", action="store_true", help="Reprocess all retrieved records.")
     parser.add_argument("--manual-login", action="store_true", help="Pause for manual login/MFA in browser.")
     parser.add_argument(
@@ -340,36 +356,57 @@ class VoucherChecker:
 
 RUN_REPORT_NAME = "Voucher_Verification_Report.xlsx"
 ALL_REPORT_NAME = "Voucher_Verification_All.xlsx"
+TOUR_RUN_REPORT_NAME = "Tour_Expense_Verification_Report.xlsx"
+TOUR_ALL_REPORT_NAME = "Tour_Expense_Verification_All.xlsx"
 
 
 def _write_reports(
-    cfg: AppConfig, run_voucher_ids: set[str], emit: ProgressFn, report_name: str | None = None
+    cfg: AppConfig,
+    run_voucher_ids: set[str],
+    emit: ProgressFn,
+    report_name: str | None = None,
+    voucher_kind: str = "cash",
 ) -> Path:
     """Write this run's report (what the UI downloads) and the full-history report.
 
-    The run report holds only the vouchers in the date range just run, so a
-    3-day run gives 3 days of vouchers, not every voucher ever checked. The
-    full-history file keeps everything, and Human Review entries typed into
-    either file are carried into both.
+    Cash Payment and Tour Expense reports are written to separate Excel workbooks
+    so Cash Payment and Tour Expense vouchers are never merged together.
+    Human Review entries typed into either file are carried into both.
     """
+    kind = "tour" if str(voucher_kind).lower().startswith("tour") else "cash"
+    default_run_name = TOUR_RUN_REPORT_NAME if kind == "tour" else RUN_REPORT_NAME
+    all_name = TOUR_ALL_REPORT_NAME if kind == "tour" else ALL_REPORT_NAME
+
     out = cfg.paths.output_dir
     # Queued web runs each get their own file (output/runs/...), so one user's
     # report is never overwritten by the next person's run.
-    run_path = (out / "runs" / report_name) if report_name else out / RUN_REPORT_NAME
-    all_path = out / ALL_REPORT_NAME
-    reviews_from = [out / RUN_REPORT_NAME, all_path, run_path]
+    run_path = (out / "runs" / report_name) if report_name else out / default_run_name
+    all_path = out / all_name
+    reviews_from = [out / default_run_name, all_path, run_path]
 
-    emit("Building Excel report...")
-    all_rows, all_atts = build_report_rows_from_db(cfg.paths.database_path)
-    generate_verification_report(all_path, rows=all_rows, attachment_rows=all_atts, review_sources=reviews_from)
-
-    run_rows, run_atts = build_report_rows_from_db(cfg.paths.database_path, voucher_ids=run_voucher_ids)
-    report_path = generate_verification_report(
-        run_path, rows=run_rows, attachment_rows=run_atts, review_sources=reviews_from
+    emit(f"Building {'Tour Expense' if kind == 'tour' else 'Cash Payment'} Excel report...")
+    all_rows, all_atts = build_report_rows_from_db(cfg.paths.database_path, voucher_kind=kind)
+    generate_verification_report(
+        all_path, rows=all_rows, attachment_rows=all_atts, review_sources=reviews_from, voucher_kind=kind
     )
+
+    run_rows, run_atts = build_report_rows_from_db(
+        cfg.paths.database_path, voucher_ids=run_voucher_ids, voucher_kind=kind
+    )
+    report_path = generate_verification_report(
+        run_path, rows=run_rows, attachment_rows=run_atts, review_sources=reviews_from, voucher_kind=kind
+    )
+    if report_name:
+        generate_verification_report(
+            out / default_run_name,
+            rows=run_rows,
+            attachment_rows=run_atts,
+            review_sources=reviews_from,
+            voucher_kind=kind,
+        )
     emit(
         f"Report ready: {report_path.name} ({len(run_rows)} line item(s) from this run). "
-        f"All {len(all_rows)} line item(s) checked so far: {all_path.name}."
+        f"All {len(all_rows)} {'Tour Expense' if kind == 'tour' else 'Cash Payment'} line item(s) checked so far: {all_path.name}."
     )
     return report_path
 
@@ -388,8 +425,15 @@ def run_verification(
     inspect_dom: bool = False,
     progress: ProgressFn | None = None,
     report_name: str | None = None,
+    voucher_kind: str = "cash",
+    employee: str | None = None,
 ) -> dict[str, Any]:
     """Run one end-to-end verification pass and return a result summary.
+
+    `voucher_kind` is "cash" (Cash Payment vouchers) or "tour" (Tour Expense
+    vouchers, checked against the TA/DA Policy as well).
+    `employee` (ERP code like "2572" or a name) limits the run to that one
+    employee's vouchers via iERP's own Name filter; blank = all employees.
 
     This is the single entry point used by BOTH the CLI and the web UI, so the
     browser-triggered run and the scheduled run do exactly the same work.
@@ -404,6 +448,9 @@ def run_verification(
     if not cfg.paths.master_rules_path.exists():
         create_master_rules_workbook(cfg.paths.master_rules_path)
     rules = load_expense_rules(cfg.paths.master_rules_path)
+    register_tour_rules(rules, load_tada_rules(cfg.paths.master_rules_path.parent / TADA_MASTER_NAME))
+    kind = "tour" if str(voucher_kind).lower().startswith("tour") else "cash"
+    kind_label = "Tour Expense" if kind == "tour" else "Cash Payment"
     db = VoucherDatabase(cfg.paths.database_path)
 
     today = datetime.now()
@@ -412,7 +459,8 @@ def run_verification(
 
     run_id = str(uuid.uuid4())[:12]
     db.start_run(run_id, from_date=from_date, till_date=till_date)
-    emit(f"Run {run_id} started for {from_date} to {till_date}.")
+    who = f" of employee {employee.strip()}" if employee and employee.strip() else ""
+    emit(f"Run {run_id} started for {kind_label} vouchers{who}, {from_date} to {till_date}.")
 
     stats: dict[str, int] = {
         "vouchers_retrieved": 0,
@@ -480,7 +528,7 @@ def run_verification(
             with erp_browser_session(cfg) as (_context, page):
                 emit(f"Logging in to Desire iERP as {cfg.erp.username or '(no username set)'}...")
                 login_to_erp(page, cfg, manual_login=manual_login)
-                emit("Login successful. Filtering Cash Payment Vouchers by date...")
+                emit(f"Login successful. Filtering {kind_label} vouchers by date...")
 
                 summaries, _ = fetch_vouchers_bulk(
                     page,
@@ -491,6 +539,9 @@ def run_verification(
                     inspect_dom=inspect_dom,
                     progress=emit,
                     fetch_details=False,
+                    filter_fn=filter_tour_vouchers if kind == "tour" else None,
+                    list_parser=parse_tour_list_html if kind == "tour" else None,
+                    employee=employee,
                 )
                 stats["vouchers_retrieved"] = len(summaries)
                 run_voucher_ids.update(s.voucher_id for s in summaries)
@@ -500,7 +551,10 @@ def run_verification(
                 # through to its files from that same page.
                 total = len(summaries)
                 for idx, summary in enumerate(summaries, start=1):
-                    voucher, err = fetch_voucher_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
+                    if kind == "tour":
+                        voucher, err = fetch_tour_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
+                    else:
+                        voucher, err = fetch_voucher_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
                     label = voucher.voucher_no or voucher.voucher_id
                     downloaded_atts: list[DownloadedAttachment] = []
                     att_err = err
@@ -523,7 +577,7 @@ def run_verification(
 
                     checker.submit(
                         f"[{idx}/{total}] {label}",
-                        normalize_voucher_record(voucher),
+                        normalize_tour_record(voucher, rules.tada) if kind == "tour" else normalize_voucher_record(voucher),
                         downloaded_atts,
                         att_err,
                     )
@@ -553,7 +607,9 @@ def run_verification(
 
     db.finish_run(run_id, stats)
 
-    report_path = _write_reports(cfg, run_voucher_ids, emit, report_name=report_name)
+    report_path = _write_reports(
+        cfg, run_voucher_ids, emit, report_name=report_name, voucher_kind=kind
+    )
 
     return {
         "run_id": run_id,
@@ -588,6 +644,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         offline_export=args.offline_export,
         inspect_dom=args.inspect_dom,
         progress=lambda msg: print(f"  {msg}"),
+        voucher_kind=args.voucher_kind,
+        employee=args.employee,
     )
     stats = result["stats"]
 

@@ -191,6 +191,77 @@ unchanged since the last run is skipped. `--force-reprocess` overrides that.
 
 ---
 
+## Tour Expense vouchers (TA/DA Policy)
+
+Pick **Tour Expense** on the run screen (or `python main.py --voucher-kind tour ...`).
+The agent walks ACCOUNT ENTRY > Tour Expense > Edit (`WklyTourDetailTabulars.aspx`),
+filters by Tour From/Till Date with EmpId set to `<ALL>`, opens each
+`WklyTourDetailTabular.aspx` voucher and downloads its supportings from the same
+`ViewUploadedFiles.aspx` popup as cash vouchers.
+
+Each tour row is split into its amounts (fare/fuel, auto, lodging, DA, food,
+other), each checked as its own line under group "Tour Expense", with line
+numbers `row*10 + component` (e.g. row 2 lodging = 23). On top of checks A-H, a
+ninth check **I. TA/DA Policy Verification** applies SOP DESPL/SOP/HR/168/00:
+
+| Rule | Outcome |
+|---|---|
+| Personal vehicle above Rs 3.35/km (two-wheeler) or Rs 10/km (car) | FAIL |
+| Personal vehicle without prior written HOD approval attached | FAIL (check G) |
+| Lodging / DA+food over the cap for designation x city A/B/C (lodging + 12% GST) | FAIL, or SUSPECT if Expense Remarks give a justification |
+| Lodging on a tour under 24 h; DA above half rate on a tour under 24 h | FAIL |
+| Food bills on top of DA the same day | FAIL |
+| Travel class above entitlement (e.g. air for an Executive) | FAIL, or SUSPECT with justification |
+| Auto above Rs 500 | FAIL; Rs 200-500 needs UPI proof, up to Rs 200 a cash voucher |
+| Payment proof missing on any bill (no Rs 5,000 sealed-invoice exemption) | FAIL (check G) |
+| Claim filed more than 7 days after the tour | FAIL (check E) |
+| Unknown designation, City Type higher than the named city, unexplained "Other" | SUSPECT |
+
+Caps, rates and the Annexure 1 city list live in `master/TADA_Rules_Master.xlsx`
+(created from the policy on first run); Accounts can edit it without a code change.
+The report adds **Voucher Kind**, **Tour Details** and **TA/DA Policy Verification**
+columns (N/A on cash lines).
+
+## Checking one employee's vouchers
+
+The run screen has an **Employee** picker holding iERP's own Name list (962
+people at the time of writing). Leave it on **All employees**, or type a few
+letters to narrow the list and pick someone.
+
+Each entry carries the ERP code exactly as iERP shows it
+(`ABHISHEK VERMA - 2833`), and choosing one sends that **code**, not the name.
+That matters: 44 names in the list belong to more than one person - there are
+two `ABHISHEK VERMA` and three `DINESH KUMAR` - so a name alone cannot say who
+is meant.
+
+From the command line, pass the code or an unambiguous name:
+
+```powershell
+python main.py --from-date 01-Dec-2026 --till-date 09-Dec-2026 --employee 2572
+python main.py --voucher-kind tour --from-date 01-Dec-2026 --till-date 09-Dec-2026 --employee "Dinesh Kumar Koli"
+```
+
+If a name matches several people the run stops and lists them with their codes,
+rather than checking the wrong person's claims:
+
+```
+'DINESH KUMAR' matches 5 people in iERP's Name list: DINESH KUMAR - 340,
+DINESH KUMAR - 1804, DINESH KUMAR - 2243, DINESH KUMAR KOLI - 2472,
+DINESH KUMAR SAIN - 2687. Enter the ERP code (the number after the name) to pick one.
+```
+
+The agent sets iERP's Name filter before pressing Filter, so the ERP returns
+only that person's vouchers. That matters on busy ranges: the grid shows 50 per
+page, so one person's older vouchers can sit pages deep.
+
+**Where the list comes from.** Reading it needs a logged-in browser, so it is
+cached in `employees.json` (ignored by git - it holds staff names) and never
+fetched during a page load. Every verification run refreshes it for nothing,
+because the agent already reads that dropdown to pick a person. **Update list**
+on the run screen forces a re-read; it is queued on the same single worker as
+the runs, so it waits for any verification in progress instead of opening a
+second iERP session.
+
 ## The Excel report
 
 `output/Voucher_Verification_Report.xlsx`, sheet **Voucher_Verification** — one row per
@@ -216,6 +287,60 @@ Two things worth knowing:
   report is regenerated, your entry is carried forward rather than overwritten.
 
 ---
+
+## Keeping the server and a laptop in step
+
+The agent drives a real browser against iERP, so it is sensitive to things that
+differ between a developer's machine and a server: how fast iERP answers, how
+much memory Chromium gets, and which versions are installed. Those differences
+caused a run to die in production with
+
+```
+TimeoutError: Locator.click: Timeout 45000ms exceeded ...
+click action done - waiting for scheduled navigations to finish
+```
+
+while the same code passed locally. Four things keep the two in step.
+
+**1. Versions are pinned.** `requirements.txt` uses `==`, not `>=`. Pinning
+Playwright pins the Chromium it bundles, because the image installs the browser
+for that exact release; the Dockerfile pins the Python patch release too. Change
+a version deliberately, run the tests, then redeploy.
+
+**2. Clicks never wait for iERP on their own.** Playwright's `click()` does not
+return when the click lands - it then waits for the postback the click
+scheduled, using the page's timeout. On a slow link that wait expires *inside*
+`click()`, so the code's own retry and error handling never runs. Every click
+that posts back goes through `click_postback` or `click_and_navigate`
+(`erp/erp_client.py`), which hand the waiting back to the caller.
+
+**3. The agent waits for what it actually needs, and polls.** iERP moves in two
+steps - a reply, then a redirect by script - so a single look at the URL can
+land between them and call a working login a failure. Logging in, reaching a
+list page and opening a sidebar submenu all poll until the thing they need is
+really there. The sidebar matters especially: collapsed submenu links stay in
+the DOM, so "the Edit link exists" does not mean it can be clicked, and a fixed
+pause after expanding the menu is a guess that is too short on a loaded server.
+
+**4. Waits are longer in production.** `ERP_NAVIGATION_TIMEOUT_MS` and
+`ERP_DOWNLOAD_TIMEOUT_MS` override `settings.json`; `render.yaml` sets both to
+120000, because reaching iERP over the internet is slower than from the office.
+
+### Comparing two machines
+
+`GET /api/health` reports what the box is running - Python, Playwright,
+google-genai, the ERP URL and the timeouts - and the same line is logged at
+startup. When something behaves differently, compare the two reports first.
+
+### If a run still fails on iERP
+
+The error names the page the browser was actually on, and a DOM dump is written
+to `logs/`. On the free Render plan those logs vanish on restart, so read them
+from the dashboard while the service is up.
+
+Note: if a Render build ever fails with `manifest unknown` for the Python base
+image, that patch release has been withdrawn - change the `FROM python:` line
+in the `Dockerfile` to the current patch of 3.13.
 
 ## Troubleshooting
 

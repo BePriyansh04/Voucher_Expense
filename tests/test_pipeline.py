@@ -28,6 +28,8 @@ def fake_erp(tmp_path: Path, monkeypatch):
         vouchers=[SimpleNamespace(voucher_no=f"GPV/{i}", voucher_id=f"v{i}") for i in range(1, 6)],
         downloaded=[],
         opened=[],
+        download_done_at=[],
+        check_started_at=[],
         checked=[],
         check_threads=set(),
         fail_check_on=None,
@@ -49,6 +51,7 @@ def fake_erp(tmp_path: Path, monkeypatch):
     def download(page, cfg, voucher):
         time.sleep(DOWNLOAD_S)
         state.downloaded.append(voucher.voucher_id)
+        state.download_done_at.append(time.perf_counter())
         return []
 
     def normalize(voucher):
@@ -63,6 +66,7 @@ def fake_erp(tmp_path: Path, monkeypatch):
         state.check_threads.add(threading.current_thread().name)
         if vid == state.fail_check_on:
             raise RuntimeError("boom")
+        state.check_started_at.append(time.perf_counter())
         time.sleep(CHECK_S)
         state.checked.append(vid)
         kw["stats"]["approve_count"] += 1
@@ -90,8 +94,10 @@ def test_checks_overlap_downloads_and_keep_order(fake_erp) -> None:
     assert fake_erp.checked == [f"v{i}" for i in range(1, n + 1)]
     assert res["stats"]["approve_count"] == n
     assert all(name.startswith("voucher-check") for name in fake_erp.check_threads)
-    # Sequential would be n * (download + check); overlapped is ~ n * download + one check.
-    assert elapsed < n * (DOWNLOAD_S + CHECK_S) * 0.8, elapsed
+    # Overlap, measured directly rather than by wall-clock (which varies with load):
+    # checking voucher 1 must start before the browser finishes the last download.
+    assert fake_erp.check_started_at[0] < fake_erp.download_done_at[-1]
+    assert elapsed < n * (DOWNLOAD_S + CHECK_S) * 2, elapsed  # sanity only
     assert any("queued for checking" in m for m in log)
 
 
@@ -250,3 +256,28 @@ def test_erp_halt_still_saves_vouchers_already_downloaded(fake_erp) -> None:
     assert "Session expired" in res["error"]
     assert fake_erp.checked == ["v1", "v2", "v3"]
     assert res["stats"]["technical_error_count"] == 1
+
+
+def test_tour_run_uses_tour_pages_and_normaliser(fake_erp, monkeypatch) -> None:
+    from erp.fetch_tour_vouchers import filter_tour_vouchers, parse_tour_list_html
+
+    seen = {}
+    real_fetch = main.fetch_vouchers_bulk
+
+    def fetch(page, cfg, **kw):
+        seen["filter_fn"], seen["list_parser"] = kw.get("filter_fn"), kw.get("list_parser")
+        return real_fetch(page, cfg, **kw)
+
+    monkeypatch.setattr(main, "fetch_vouchers_bulk", fetch)
+    monkeypatch.setattr(main, "fetch_tour_detail_isolated", lambda page, cfg, s, inspect_dom=False: (s, ""))
+    monkeypatch.setattr(main, "fetch_voucher_detail_isolated",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("cash detail page opened in a tour run")))
+    tour_normalised = []
+    monkeypatch.setattr(main, "normalize_tour_record",
+                        lambda v, tada: tour_normalised.append(v.voucher_id) or [SimpleNamespace(voucher_id=v.voucher_id, voucher_no=v.voucher_no)])
+    log: list[str] = []
+    res = main.run_verification("04-Dec-2026", "04-Dec-2026", progress=log.append, voucher_kind="tour")
+    assert res["ok"] is True
+    assert seen == {"filter_fn": filter_tour_vouchers, "list_parser": parse_tour_list_html}
+    assert tour_normalised == [f"v{i}" for i in range(1, 6)]
+    assert any("Tour Expense vouchers" in m for m in log)

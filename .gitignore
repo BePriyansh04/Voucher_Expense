@@ -20,9 +20,12 @@ database/*.db-journal
 *.xls
 *.xlsx
 !master/Expense_Rules_Master.xlsx
+!master/TADA_Rules_Master.xlsx
 
 # Web UI accounts (hashed) and token signing key
 users.json
+# Cached copy of iERP's employee list (staff names) - re-read from iERP
+employees.json
 database/.app_secret
 .app_secret
 

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 REPORT_COLUMNS: list[str] = [
     # Original ERP information (1-18)
     "Voucher ID",
+    "Voucher Kind",
     "Line Item ID",
     "Employee ID",
     "Employee Name",
@@ -27,6 +28,7 @@ REPORT_COLUMNS: list[str] = [
     "Voucher Date",
     "Expense Group",
     "Expense Subgroup",
+    "Tour Details",
     "Amount Before GST",
     "CGST Percentage",
     "SGST Percentage",
@@ -67,6 +69,7 @@ REPORT_COLUMNS: list[str] = [
     "Amount Verification",
     "Supporting Document Verification",
     "Duplicate Verification",
+    "TA/DA Policy Verification",
     "Overall Validation Status",
     # Final AI recommendation (42-49)
     "Final Decision",
@@ -84,18 +87,93 @@ REPORT_COLUMNS: list[str] = [
     "Review Date",
 ]
 
+TOUR_REPORT_COLUMNS: list[str] = [
+    # Original ERP & Tour information
+    "Voucher ID",
+    "Voucher Kind",
+    "Line Item ID",
+    "Employee ID",
+    "Employee Name",
+    "Designation",
+    "Project Name",
+    "Voucher Date",
+    "Visit Date",
+    "Tour Type",
+    "City Type",
+    "From City / Place",
+    "To City / Place",
+    "Vehicle / Travel Mode",
+    "Distance (KM)",
+    "Expense Group",
+    "Expense Subgroup",
+    "Tour Details",
+    "ERP Claimed Amount",
+    "Master Allowed Amount",
+    "Payment Status",
+    "ERP Workflow Status",
+    # Clickable iERP deep links
+    "Supporting Documents Link",
+    "Voucher Link",
+    # Supporting document information
+    "Supporting Document Filename",
+    "Supporting Document Type",
+    "Extracted Vendor / Merchant",
+    "Extracted Bill / Invoice Number",
+    "Extracted Document Date",
+    "Extracted Transaction Date",
+    "Extracted Transaction Reference",
+    "Extracted Amount",
+    "Extracted Payment Method",
+    "Extracted Payment Status",
+    "Document Readability",
+    "Extraction Confidence",
+    "AI Requirements Met",
+    "AI Relevance to Claim",
+    "AI Alteration Signs",
+    # Validation results
+    "Employee Verification",
+    "Project Verification",
+    "Expense Group Verification",
+    "Expense Subgroup Verification",
+    "Date Verification",
+    "Amount Verification",
+    "Supporting Document Verification",
+    "Duplicate Verification",
+    "TA/DA Policy Verification",
+    "Overall Validation Status",
+    # Final AI recommendation
+    "Final Decision",
+    "Decision Reason",
+    "Detected Issues",
+    "Uncertainties",
+    "Required Action",
+    "Gemini Analysis Reference",
+    "Verification Timestamp",
+    "Policy Version",
+    # Human review
+    "Reviewer Decision",
+    "Reviewer Name",
+    "Reviewer Remarks",
+    "Review Date",
+]
+
 _INR_COLUMNS = {
     "Amount Before GST",
     "CGST Amount",
     "SGST Amount",
     "IGST Amount",
     "ERP Amount Including Tax",
+    "ERP Claimed Amount",
+    "Master Allowed Amount",
     "Extracted Amount",
     "Extracted Taxable Amount",
     "Extracted GST Amount",
 }
 
 _WRAP_COLUMNS = {
+    "Tour Details",
+    "From City / Place",
+    "To City / Place",
     "Supporting Document Filename",
     "AI Requirements Met",
     "AI Relevance to Claim",
@@ -150,10 +228,10 @@ _SECTION_STARTS: list[tuple[str, str]] = [
 ]
 
 
-def _header_fill_for_col(col_idx: int) -> PatternFill:
+def _header_fill_for_col(col_idx: int, columns: list[str] = REPORT_COLUMNS) -> PatternFill:
     color = _SECTION_STARTS[0][1]
     for start_name, start_color in _SECTION_STARTS:
-        if start_name in REPORT_COLUMNS and col_idx >= REPORT_COLUMNS.index(start_name) + 1:
+        if start_name in columns and col_idx >= columns.index(start_name) + 1:
             color = start_color
     return PatternFill(start_color=color, end_color=color, fill_type="solid")
 
@@ -165,9 +243,13 @@ def _load_existing_human_reviews(report_path: Path) -> dict[tuple[str, str], tup
         return reviews
     try:
         wb = openpyxl.load_workbook(report_path, data_only=True)
-        if "Voucher_Verification" not in wb.sheetnames:
+        sheet_name = next(
+            (s for s in ("Voucher_Verification", "Tour_Expense_Verification") if s in wb.sheetnames),
+            None,
+        )
+        if sheet_name is None:
             return reviews
-        ws = wb["Voucher_Verification"]
+        ws = wb[sheet_name]
         headers = [ws.cell(row=1, column=c).value for c in range(1, ws.max_column + 1)]
         idx = {h: i + 1 for i, h in enumerate(headers) if h}
         required = ("Voucher ID", "Line Item ID", "Reviewer Decision", "Reviewer Name", "Reviewer Remarks", "Review Date")
@@ -204,19 +286,51 @@ def _sum_optional(values: list[Any]) -> float | None:
     return round(sum(nums), 2) if nums else None
 
 
+def _tour_details(raw: str | None) -> str:
+    """One readable cell of tour context: who, where, when, how."""
+    if not raw:
+        return ""
+    try:
+        t = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    parts = [
+        f"{t.get('tour_voucher_type', '')}".strip(),
+        f"Designation: {t['designation']}" if t.get("designation") else "",
+        f"Tour {t.get('from_date', '')} to {t.get('to_date', '')}" + (f" ({t['tour_hours']:g} h)" if t.get("tour_hours") is not None else ""),
+        f"Row {t['row']} {t.get('visit_date', '')}: {t.get('from_place', '')} -> {t.get('to_place', '')}" if t.get("row") else "",
+        f"City {t['city_type']}" if t.get("city_type") else "",
+        f"{t.get('start_time', '')}-{t.get('end_time', '')}" if t.get("start_time") else "",
+        f"By {t['traveling_by']}" if t.get("traveling_by") else "",
+        f"{t['km']:g} km" if t.get("km") else "",
+        "Night halt" if t.get("night_halt") else "",
+    ]
+    return " | ".join(p for p in parts if p)
+
+
 def build_report_rows_from_db(
     db_target: Path | str | VoucherDatabase,
     voucher_ids: set[str] | None = None,
+    voucher_kind: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read consolidated voucher line items and attachment details via VoucherDatabase.
 
     `voucher_ids` limits the report to those vouchers (one run); None = everything.
+    `voucher_kind` ("cash" or "tour") separates Cash Payment and Tour Expense reports.
     """
     db = db_target if isinstance(db_target, VoucherDatabase) else VoucherDatabase(db_target)
     line_rows, att_rows = db.export_all_rows_for_report()
     if voucher_ids is not None:
         line_rows = [r for r in line_rows if dict(r)["voucher_id"] in voucher_ids]
         att_rows = [a for a in att_rows if dict(a)["voucher_id"] in voucher_ids]
+    if voucher_kind is not None:
+        want_tour = str(voucher_kind).lower().startswith("tour")
+        line_rows = [
+            r for r in line_rows
+            if (dict(r).get("voucher_kind") == "Tour Expense") == want_tour
+        ]
+        allowed_vids = {dict(r)["voucher_id"] for r in line_rows}
+        att_rows = [a for a in att_rows if dict(a)["voucher_id"] in allowed_vids]
 
     # Voucher-level iERP deep links, so the per-attachment sheet can link back too.
     support_url_by_voucher: dict[str, str] = {}
@@ -291,16 +405,36 @@ def build_report_rows_from_db(
                 return entry.get("status", "")
             return str(entry or "")
 
+        tour_ctx: dict[str, Any] = {}
+        if rd.get("tour_json"):
+            try:
+                tour_ctx = json.loads(rd["tour_json"]) or {}
+            except (TypeError, ValueError):
+                tour_ctx = {}
+
+        master_allowed = tour_ctx.get("master_allowed_amount")
+        km_val = tour_ctx.get("km")
+
         main_rows.append(
             {
                 "Voucher ID": rd["voucher_no"] or rd["voucher_id"],
+                "Voucher Kind": rd.get("voucher_kind") or "Cash Payment",
                 "Line Item ID": f"{rd['voucher_id']}#{rd['line_no']}",
                 "Employee ID": rd.get("employee_id", ""),
                 "Employee Name": rd.get("employee_name", ""),
+                "Designation": tour_ctx.get("designation", ""),
                 "Project Name": rd.get("project_name", ""),
                 "Voucher Date": rd.get("voucher_date", ""),
+                "Visit Date": tour_ctx.get("visit_date", "") or rd.get("line_date", ""),
+                "Tour Type": tour_ctx.get("tour_voucher_type", ""),
+                "City Type": tour_ctx.get("city_type", ""),
+                "From City / Place": tour_ctx.get("from_place", ""),
+                "To City / Place": tour_ctx.get("to_place", ""),
+                "Vehicle / Travel Mode": tour_ctx.get("traveling_by", ""),
+                "Distance (KM)": float(km_val) if km_val else None,
                 "Expense Group": rd.get("expense_group", ""),
                 "Expense Subgroup": rd.get("expense_subgroup", ""),
+                "Tour Details": _tour_details(rd.get("tour_json")),
                 "Amount Before GST": rd.get("amt_before_gst", 0.0),
                 "CGST Percentage": rd.get("cgst_per", 0.0),
                 "SGST Percentage": rd.get("sgst_per", 0.0),
@@ -309,6 +443,8 @@ def build_report_rows_from_db(
                 "SGST Amount": rd.get("sgst_amt", 0.0),
                 "IGST Amount": rd.get("igst_amt", 0.0),
                 "ERP Amount Including Tax": rd.get("amount_including_tax", 0.0),
+                "ERP Claimed Amount": rd.get("amount_including_tax", 0.0),
+                "Master Allowed Amount": float(master_allowed) if master_allowed is not None else None,
                 "Payment Status": rd.get("payment_status", ""),
                 "ERP Workflow Status": rd.get("erp_workflow_status", ""),
                 "Supporting Documents Link": rd.get("supporting_docs_url", "") or "",
@@ -348,6 +484,7 @@ def build_report_rows_from_db(
                 "Amount Verification": val_status("amount_verification"),
                 "Supporting Document Verification": val_status("supporting_doc_verification"),
                 "Duplicate Verification": val_status("duplicate_verification"),
+                "TA/DA Policy Verification": val_status("tada_verification") or "N/A",
                 "Overall Validation Status": rd.get("processing_status", ""),
                 "Final Decision": rd.get("last_decision", ""),
                 "Decision Reason": rd.get("decision_reason", ""),
@@ -372,8 +509,13 @@ def generate_verification_report(
     rows: list[dict[str, Any]],
     attachment_rows: list[dict[str, Any]] | None = None,
     review_sources: list[Path] | None = None,
+    voucher_kind: str | None = None,
 ) -> Path:
-    """Write formatted Voucher_Verification_Report.xlsx safely (with locked-file fallback).
+    """Write formatted Excel report safely (with locked-file fallback).
+
+    Cash Payment reports use the `Voucher_Verification` sheet and `REPORT_COLUMNS`.
+    Tour Expense reports (`voucher_kind="tour"`) use the `Tour_Expense_Verification`
+    sheet and `TOUR_REPORT_COLUMNS`, completely separate from Cash Payment reports.
 
     Human Review columns are carried forward from `report_path` and from any
     `review_sources` (e.g. the run report and the full-history report), so a
@@ -384,17 +526,21 @@ def generate_verification_report(
     for src in [*(review_sources or []), report_path]:
         existing_reviews.update(_load_existing_human_reviews(src))
 
+    is_tour = str(voucher_kind or "").lower().startswith("tour")
+    columns = TOUR_REPORT_COLUMNS if is_tour else REPORT_COLUMNS
+    sheet_name = "Tour_Expense_Verification" if is_tour else "Voucher_Verification"
+
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Voucher_Verification"
+    ws.title = sheet_name
 
     thin_side = Side(style="thin", color="D9D9D9")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
     # Header Row
-    for col_idx, col_name in enumerate(REPORT_COLUMNS, start=1):
+    for col_idx, col_name in enumerate(columns, start=1):
         cell = ws.cell(row=1, column=col_idx, value=col_name)
-        cell.fill = _header_fill_for_col(col_idx)
+        cell.fill = _header_fill_for_col(col_idx, columns)
         cell.font = Font(color="FFFFFF", bold=True, size=10)
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = cell_border
@@ -410,7 +556,7 @@ def generate_verification_report(
             row_data["Reviewer Remarks"] = r_rem or ""
             row_data["Review Date"] = r_date or ""
 
-        for col_idx, col_name in enumerate(REPORT_COLUMNS, start=1):
+        for col_idx, col_name in enumerate(columns, start=1):
             val = row_data.get(col_name, "")
             cell = ws.cell(row=row_idx, column=col_idx, value=val)
             cell.border = cell_border
@@ -424,7 +570,7 @@ def generate_verification_report(
             elif col_name in _INR_COLUMNS and isinstance(val, (int, float)):
                 cell.number_format = "₹#,##0.00"
                 cell.alignment = Alignment(horizontal="right", vertical="top")
-            elif col_name in {"CGST Percentage", "SGST Percentage", "IGST Percentage", "Extraction Confidence"} and isinstance(val, (int, float)):
+            elif col_name in {"CGST Percentage", "SGST Percentage", "IGST Percentage", "Extraction Confidence", "Distance (KM)"} and isinstance(val, (int, float)):
                 cell.number_format = "0.00"
                 cell.alignment = Alignment(horizontal="right", vertical="top")
             elif col_name in _WRAP_COLUMNS:
@@ -437,12 +583,12 @@ def generate_verification_report(
                 cell.alignment = Alignment(horizontal="left", vertical="top")
 
     last_row = max(2, len(rows) + 1)
-    last_col_letter = get_column_letter(len(REPORT_COLUMNS))
+    last_col_letter = get_column_letter(len(columns))
     ws.freeze_panes = "C2"
     ws.auto_filter.ref = f"A1:{last_col_letter}{last_row}"
 
     # Conditional formatting for Final Decision column
-    decision_col_idx = REPORT_COLUMNS.index("Final Decision") + 1
+    decision_col_idx = columns.index("Final Decision") + 1
     decision_col_letter = get_column_letter(decision_col_idx)
     decision_range = f"{decision_col_letter}2:{decision_col_letter}{last_row}"
 
@@ -475,7 +621,7 @@ def generate_verification_report(
     )
 
     # Column widths
-    for col_idx, col_name in enumerate(REPORT_COLUMNS, start=1):
+    for col_idx, col_name in enumerate(columns, start=1):
         max_len = len(col_name)
         for r_idx in range(2, len(rows) + 2):
             v = ws.cell(row=r_idx, column=col_idx).value

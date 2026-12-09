@@ -1,33 +1,44 @@
+# Exact versions, so the server runs what the developer's machine runs.
+#
+# These were ">=" until Dec-2026, which meant pip resolved whatever was newest
+# on the day each environment was built: the laptop and Render could end up on
+# different releases of Playwright - and so on different bundled Chromium
+# builds - which is how iERP automation can pass locally and fail in production.
+# Pinning Playwright pins the browser too, because the image runs
+# `playwright install chromium` for this exact release.
+#
+# To move a version: change it here, run the tests, then redeploy.
+
 # Core configuration & utilities
-python-dotenv>=1.0.1
-PyYAML>=6.0.2
-requests>=2.32.3
-tenacity>=9.0.0
-SQLAlchemy>=2.0.35
+python-dotenv==1.2.4
+PyYAML==6.0.4
+requests==2.34.2
+tenacity==9.1.4
+SQLAlchemy==2.1.9
 
 # Web API & Auth
-fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
-python-multipart>=0.0.12
-PyJWT>=2.9.0
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.34
+PyJWT==2.15.1
 
-# Phase 2-3: ERP Browser Automation & HTML Parsing
-playwright>=1.49.0
-beautifulsoup4>=4.12.3
-lxml>=5.3.0
+# ERP browser automation & HTML parsing
+playwright==1.65.2
+beautifulsoup4==4.15.0
+lxml==6.1.3
 
-# Phase 4: Document Processing, OCR & Gemini AI
-google-genai>=3.5.0
-pydantic>=2.10.0
-PyMuPDF>=1.25.0
-Pillow>=11.0.0
-pytesseract>=0.3.13
+# Document processing, OCR & Gemini AI
+google-genai==3.6.1
+pydantic==2.14.4
+PyMuPDF==2.2
+Pillow==13.0.0
+pytesseract==0.3.13
 
-# Phase 5-7: Data Processing & Excel Reporting
-pandas>=2.2.3
-openpyxl>=3.1.5
-xlrd>=2.0.1
+# Data processing & Excel reporting
+pandas==3.1.1
+openpyxl==3.1.5
+xlrd==2.0.2
 
-# Phase 9: Testing
-pytest>=8.3.4
-httpx>=0.28.0
+# Testing (kept here so a deployed box can run the suite against itself)
+pytest==9.2.0
+httpx==0.29.0

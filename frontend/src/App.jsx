@@ -19,6 +19,11 @@ import Login from "./Login";
 
 const ACTIVE = new Set(["queued", "running"]);
 
+const KINDS = {
+  cash: { title: "Cash Payment", sub: "Expense Master / Reimbursement Policy", policy: "Reimbursement Policy" },
+  tour: { title: "Tour Expense", sub: "TA/DA Policy: lodging, DA, travel, km", policy: "TA/DA Policy" },
+};
+
 const MONTHS = [
   "Jan", "Feb", "Mar", "Apr", "May", "Jun",
   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -105,6 +110,12 @@ function RunScreen({ user, onSignOut }) {
   const [maxVouchers, setMaxVouchers] = useState("");
   const [forceReprocess, setForceReprocess] = useState(false);
   const [manualLogin, setManualLogin] = useState(false);
+  const [voucherKind, setVoucherKind] = useState("cash");
+  const [employee, setEmployee] = useState("");
+  const [employees, setEmployees] = useState([]);
+  const [employeeMeta, setEmployeeMeta] = useState({ count: 0, fetched_at: "", refresh: {} });
+  const [employeeSearch, setEmployeeSearch] = useState("");
+  const [loadingEmployees, setLoadingEmployees] = useState(false);
 
   const [run, setRun] = useState(null);
   const [starting, setStarting] = useState(false);
@@ -127,6 +138,8 @@ function RunScreen({ user, onSignOut }) {
       .catch((err) => {
         if (err.status !== 401) setConfigError(`${err.message}. Is the verification service running?`);
       });
+
+    loadEmployees();
 
     // After a page refresh, pick up the run this browser last started.
     const lastRunId = localStorage.getItem(RUN_KEY);
@@ -188,6 +201,8 @@ function RunScreen({ user, onSignOut }) {
         max_vouchers: maxVouchers ? Number(maxVouchers) : null,
         force_reprocess: forceReprocess,
         manual_login: manualLogin,
+        voucher_kind: voucherKind,
+        employee: employee.trim() || null,
       });
       localStorage.setItem(RUN_KEY, started.run_id);
       const snapshot = await api.getRun(started.run_id);
@@ -196,6 +211,42 @@ function RunScreen({ user, onSignOut }) {
       setErrMsg(err.message);
     } finally {
       setStarting(false);
+    }
+  }
+
+  async function loadEmployees() {
+    try {
+      const data = await api.employees();
+      setEmployees(data.employees || []);
+      setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
+      return data;
+    } catch (err) {
+      if (err.status !== 401) setErrMsg(err.message);
+      return null;
+    }
+  }
+
+  /** Ask iERP for the Name list. It runs on the same single worker as the
+   *  verification runs, so it may have to wait for one to finish. */
+  async function handleRefreshEmployees() {
+    setErrMsg("");
+    setLoadingEmployees(true);
+    try {
+      await api.refreshEmployees();
+      for (let i = 0; i < 240; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const data = await loadEmployees();
+        const state = data?.refresh?.status;
+        if (state === "completed") break;
+        if (state === "failed") {
+          setErrMsg(data.refresh.error || "Could not read the employee list from iERP.");
+          break;
+        }
+      }
+    } catch (err) {
+      setErrMsg(err.message);
+    } finally {
+      setLoadingEmployees(false);
     }
   }
 
@@ -214,12 +265,28 @@ function RunScreen({ user, onSignOut }) {
   async function handleDownload(scope = "run") {
     setErrMsg("");
     try {
-      if (scope === "run") await api.downloadRunReport(run.run_id);
-      else await api.downloadAllReport();
+      if (scope === "run") await api.downloadRunReport(run.run_id, run.voucher_kind || voucherKind);
+      else await api.downloadAllReport(voucherKind);
     } catch (err) {
       setErrMsg(err.message);
     }
   }
+
+  const allHistoryAvailable =
+    voucherKind === "tour"
+      ? Boolean(config?.tour_report_available || (run?.status === "completed" && run?.voucher_kind === "tour"))
+      : Boolean(config?.report_available || (run?.status === "completed" && run?.voucher_kind !== "tour"));
+  const lastReportModified =
+    voucherKind === "tour" ? config?.tour_report_modified : config?.report_modified;
+
+  // The picker lists everyone; the search box only narrows what is rendered.
+  // The chosen person always stays in the list, so narrowing cannot silently
+  // drop the current selection.
+  const employeeQuery = employeeSearch.trim().toLowerCase();
+  const visibleEmployees = employeeQuery
+    ? employees.filter((e) => e.label.toLowerCase().includes(employeeQuery) || e.filter === employee)
+    : employees;
+  const chosenEmployee = employees.find((e) => e.filter === employee);
 
   const stats = run?.stats || {};
   const hasStats = Object.keys(stats).length > 0;
@@ -306,10 +373,28 @@ function RunScreen({ user, onSignOut }) {
           <h2>
             <CalendarDays size={18} /> Retrieve and verify vouchers
           </h2>
+          <div className="kind-toggle" role="radiogroup" aria-label="Voucher type">
+            {Object.entries(KINDS).map(([key, k]) => (
+              <label key={key} className={`kind-option ${voucherKind === key ? "active" : ""}`}>
+                <input
+                  type="radio"
+                  name="voucher-kind"
+                  value={key}
+                  checked={voucherKind === key}
+                  disabled={isRunning}
+                  onChange={() => setVoucherKind(key)}
+                />
+                <span className="kind-title">{k.title}</span>
+                <span className="kind-sub">{k.sub}</span>
+              </label>
+            ))}
+          </div>
+
           <p className="panel-hint">
-            Pick the voucher date range. The agent logs in to Desire iERP, downloads each
-            voucher and its supporting documents, checks them against the Reimbursement Policy,
-            and writes an Excel report with an Approve / Disapprove / Suspect call per line item.
+            Pick the {voucherKind === "tour" ? "tour" : "voucher"} date range. The agent logs in to Desire iERP,
+            downloads each {KINDS[voucherKind].title.toLowerCase()} voucher and its supporting documents,
+            checks them against the {KINDS[voucherKind].policy}, and writes an Excel report with an
+            Approve / Disapprove / Suspect call per line item.
           </p>
 
           <div className="field-row">
@@ -333,6 +418,75 @@ function RunScreen({ user, onSignOut }) {
                 disabled={isRunning}
                 onChange={(e) => setTillDate(e.target.value)}
               />
+            </label>
+
+            <label className="field employee-field">
+              <span>
+                Employee{" "}
+                <HelpCircle
+                  size={13}
+                  title="iERP's own Name list. People who share a name are told apart by the ERP code after it."
+                />
+              </span>
+
+              {employees.length > 0 ? (
+                <>
+                  <input
+                    type="search"
+                    className="employee-search"
+                    placeholder={`Type to narrow ${employees.length} employees...`}
+                    value={employeeSearch}
+                    disabled={isRunning}
+                    onChange={(e) => setEmployeeSearch(e.target.value)}
+                  />
+                  <select
+                    className="employee-select"
+                    value={employee}
+                    disabled={isRunning}
+                    onChange={(e) => setEmployee(e.target.value)}
+                  >
+                    <option value="">All employees</option>
+                    {visibleEmployees.map((e) => (
+                      <option key={`${e.value}|${e.label}`} value={e.filter}>
+                        {e.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="employee-note">
+                    {employeeQuery && visibleEmployees.length === 0
+                      ? "No employee matches that."
+                      : employee
+                        ? `Checking only ${chosenEmployee ? chosenEmployee.label : employee}.`
+                        : "All employees."}{" "}
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={handleRefreshEmployees}
+                      disabled={loadingEmployees || isRunning}
+                      title="Re-read the Name list from iERP. Runs after any verification in progress."
+                    >
+                      {loadingEmployees ? "Updating..." : "Update list"}
+                    </button>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn-secondary employee-load"
+                    onClick={handleRefreshEmployees}
+                    disabled={loadingEmployees || isRunning}
+                  >
+                    {loadingEmployees ? <Loader2 size={14} className="spin" /> : <Users size={14} />}
+                    {loadingEmployees ? " Reading from iERP..." : " Load employee list"}
+                  </button>
+                  <span className="employee-note">
+                    {loadingEmployees
+                      ? "Signing in to iERP to read the Name list; this waits for any run in progress."
+                      : "Not loaded yet. Any verification run also fills this in."}
+                  </span>
+                </>
+              )}
             </label>
 
             <label className="field narrow">
@@ -398,10 +552,11 @@ function RunScreen({ user, onSignOut }) {
             <button
               className="btn-secondary"
               onClick={() => handleDownload("all")}
-              disabled={!config?.report_available && run?.status !== "completed"}
-              title="Every voucher checked so far, across all runs and users"
+              disabled={!allHistoryAvailable}
+              title={`Every ${KINDS[voucherKind].title.toLowerCase()} voucher checked so far, across all runs and users`}
             >
-              <FileSpreadsheet size={16} /> Full history
+              <FileSpreadsheet size={16} />{" "}
+              {voucherKind === "tour" ? "Full tour history" : "Full cash history"}
             </button>
 
             <button
@@ -414,9 +569,10 @@ function RunScreen({ user, onSignOut }) {
               Gemini
             </button>
 
-            {config?.report_available && !run && (
+            {lastReportModified && !run && (
               <span className="muted">
-                Last report generated {config.report_modified.replace("T", " ")}
+                Last {KINDS[voucherKind].title.toLowerCase()} report generated{" "}
+                {lastReportModified.replace("T", " ")}
               </span>
             )}
           </div>
@@ -444,7 +600,8 @@ function RunScreen({ user, onSignOut }) {
               {ACTIVE.has(run.status) && <Loader2 size={18} className="spin" />}
               {run.status === "completed" && <CheckCircle2 size={18} className="ok-icon" />}
               {run.status === "failed" && <XCircle size={18} className="fail-icon" />}
-              Run {run.run_id} — {run.from_date} to {run.till_date}
+              {KINDS[run.voucher_kind || "cash"].title} run {run.run_id} — {run.from_date} to {run.till_date}
+              {run.employee ? ` — employee ${run.employee}` : ""}
             </h2>
 
             {run.status === "queued" && (
@@ -456,7 +613,8 @@ function RunScreen({ user, onSignOut }) {
                   {run.running_now && (
                     <>
                       {" "}
-                      Now running: {run.running_now.started_by}&rsquo;s run for{" "}
+                      Now running: {run.running_now.started_by}&rsquo;s{" "}
+                      {KINDS[run.running_now.voucher_kind || "cash"].title.toLowerCase()} run for{" "}
                       {run.running_now.from_date} to {run.running_now.till_date}.
                     </>
                   )}{" "}

@@ -48,7 +48,7 @@ def test_paging_waits_for_postback_and_collects_every_page(monkeypatch) -> None:
     def next_link(page, selectors, timeout_ms=0):
         if page.page_no >= 3 or page.pending is not None:
             return None
-        return SimpleNamespace(click=lambda: setattr(page, "pending", page.page_no + 1))
+        return SimpleNamespace(click=lambda **kw: setattr(page, "pending", page.page_no + 1))
 
     monkeypatch.setattr(fv, "find_first_visible_locator", next_link)
     cfg = SimpleNamespace(erp=SimpleNamespace(navigation_timeout_ms=5000))
@@ -105,4 +105,4 @@ def test_download_report_holds_only_this_runs_vouchers_and_keeps_reviews(tmp_pat
     all_rows = rows(all_file)
     dec_col = hdr.index("Reviewer Decision")
     assert {x[0]: x[dec_col] for x in all_rows}["GPV/old-1"] == "APPROVED"
-    assert "1 line item(s) from this run" in log[-1] and "All 3 line item(s)" in log[-1]
+    assert "1 line item(s) from this run" in log[-1] and "All 3 Cash Payment line item(s)" in log[-1]

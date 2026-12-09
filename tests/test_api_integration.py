@@ -62,7 +62,10 @@ class FakePipeline:
     def gate(self, from_date: str) -> threading.Event:
         return self.release.setdefault(from_date, threading.Event())
 
-    def __call__(self, from_date, till_date, max_vouchers, force_reprocess, manual_login, progress, report_name):
+    def __call__(self, from_date, till_date, max_vouchers, force_reprocess, manual_login, progress, report_name,
+                 voucher_kind="cash", employee=None):
+        self.kinds = getattr(self, "kinds", []) + [voucher_kind]
+        self.employees = getattr(self, "employees", []) + [employee]
         with self._lock:
             self.running += 1
             self.max_parallel = max(self.max_parallel, self.running)
@@ -214,3 +217,38 @@ def test_config_after_sign_in(client: TestClient) -> None:
     assert cfg["gemini_model"] == "gemini-3.8-flash"
     res = client.get("/api/gemini/check").json()
     assert res["ok"] is False and "GEMINI_API_KEY" in res["message"]
+
+
+
+def test_voucher_kind_reaches_the_pipeline_and_snapshot(client: TestClient, monkeypatch, tmp_path: Path) -> None:
+    fake = FakePipeline(tmp_path)
+    fake.gate("04-Dec-2026").set()
+    monkeypatch.setattr(server, "run_verification", fake)
+    run = client.post("/api/run", json={"from_date": "04-Dec-2026", "till_date": "04-Dec-2026", "voucher_kind": "tour"}).json()
+    snap = _wait_for(client, run["run_id"], "completed")
+    assert snap["voucher_kind"] == "tour"
+    assert fake.kinds == ["tour"]
+    assert any("Tour Expense vouchers" in p["message"] for p in snap["progress"])
+    bad = client.post("/api/run", json={"from_date": "04-Dec-2026", "till_date": "04-Dec-2026", "voucher_kind": "petrol"})
+    assert bad.status_code == 422
+
+
+def test_separate_cash_and_tour_report_downloads(client: TestClient, tmp_path: Path) -> None:
+    out_dir = tmp_path / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / server.ALL_REPORT_FILENAME).write_bytes(b"CASH-ALL")
+    (out_dir / server.TOUR_ALL_REPORT_FILENAME).write_bytes(b"TOUR-ALL")
+
+    cfg = client.get("/api/config").json()
+    assert cfg["report_available"] is True
+    assert cfg["tour_report_available"] is True
+
+    cash_res = client.get("/api/report/download?scope=all&voucher_kind=cash")
+    assert cash_res.status_code == 200
+    assert cash_res.content == b"CASH-ALL"
+    assert server.ALL_REPORT_FILENAME in cash_res.headers["content-disposition"]
+
+    tour_res = client.get("/api/report/download?scope=all&voucher_kind=tour")
+    assert tour_res.status_code == 200
+    assert tour_res.content == b"TOUR-ALL"
+    assert server.TOUR_ALL_REPORT_FILENAME in tour_res.headers["content-disposition"]

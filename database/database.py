@@ -69,6 +69,8 @@ voucher_line_items_tbl = Table(
     Column("erp_updated_on", Text),
     Column("supporting_docs_url", Text),
     Column("voucher_url", Text),
+    Column("voucher_kind", Text, default="Cash Payment"),
+    Column("tour_json", Text),
     Column("source_hash", Text),
     Column("attachment_hashes_json", Text),
     Column("policy_version", Text),
@@ -197,6 +199,8 @@ class VoucherDatabase:
                     "is_demo": "ALTER TABLE voucher_line_items ADD COLUMN is_demo INTEGER DEFAULT 0",
                     "supporting_docs_url": "ALTER TABLE voucher_line_items ADD COLUMN supporting_docs_url TEXT DEFAULT ''",
                     "voucher_url": "ALTER TABLE voucher_line_items ADD COLUMN voucher_url TEXT DEFAULT ''",
+                    "voucher_kind": "ALTER TABLE voucher_line_items ADD COLUMN voucher_kind TEXT DEFAULT 'Cash Payment'",
+                    "tour_json": "ALTER TABLE voucher_line_items ADD COLUMN tour_json TEXT DEFAULT ''",
                 }
                 for col_name, ddl in migrations.items():
                     if col_name not in cols:
@@ -402,6 +406,8 @@ class VoucherDatabase:
             "erp_updated_on": item_data.get("erp_updated_on", ""),
             "supporting_docs_url": item_data.get("supporting_docs_url", ""),
             "voucher_url": item_data.get("voucher_url", ""),
+            "voucher_kind": item_data.get("voucher_kind") or "Cash Payment",
+            "tour_json": json.dumps(item_data["tour"], ensure_ascii=False, default=str) if item_data.get("tour") else "",
             "source_hash": item_data.get("source_hash", ""),
             "attachment_hashes_json": att_hashes_json,
             "policy_version": item_data.get("policy_version", ""),

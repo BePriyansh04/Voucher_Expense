@@ -105,11 +105,27 @@ export const api = {
 
   checkGemini: () => request("/api/gemini/check"),
 
-  /** Report for one run: only the vouchers in that run's date range. */
-  downloadRunReport: (runId) =>
-    download(`/api/run/${runId}/report`, "Voucher_Verification_Report.xlsx"),
+  /** iERP's Name list for the employee picker (served from the cache). */
+  employees: () => request("/api/employees"),
 
-  /** Every voucher checked so far, across all runs and users. */
-  downloadAllReport: () =>
-    download("/api/report/download?scope=all", "Voucher_Verification_All.xlsx"),
+  /** Queue a re-read of iERP's Name list; poll employees() for the result. */
+  refreshEmployees: () => request("/api/employees/refresh", { method: "POST" }),
+
+  /** Report for one run: only the vouchers in that run's date range. */
+  downloadRunReport: (runId, voucherKind = "cash") =>
+    download(
+      `/api/run/${runId}/report`,
+      voucherKind === "tour"
+        ? "Tour_Expense_Verification_Report.xlsx"
+        : "Voucher_Verification_Report.xlsx"
+    ),
+
+  /** Every voucher checked so far for the selected voucher kind (cash or tour). */
+  downloadAllReport: (voucherKind = "cash") =>
+    download(
+      `/api/report/download?scope=all&voucher_kind=${encodeURIComponent(voucherKind)}`,
+      voucherKind === "tour"
+        ? "Tour_Expense_Verification_All.xlsx"
+        : "Voucher_Verification_All.xlsx"
+    ),
 };
