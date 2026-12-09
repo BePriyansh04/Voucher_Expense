@@ -110,6 +110,11 @@ export const api = {
 
   /** Queue a re-read of iERP's Name list; poll employees() for the result. */
   refreshEmployees: () => request("/api/employees/refresh", { method: "POST" }),
+  restoreEmployees: (employees) =>
+    request("/api/employees/restore", {
+      method: "POST",
+      body: JSON.stringify({ employees: employees.map((e) => ({ value: e.value || "", label: e.label })) }),
+    }),
 
   /** Report for one run: only the vouchers in that run's date range. */
   downloadRunReport: (runId, voucherKind = "cash") =>

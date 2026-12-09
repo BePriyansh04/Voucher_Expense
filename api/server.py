@@ -142,7 +142,6 @@ _queue_sequence = itertools.count()
 _worker: threading.Thread | None = None
 _employee_jobs: dict[str, dict[str, Any]] = {}
 _latest_employee_job: str | None = None
-_auto_employee_refresh_tried = False
 
 
 def _queue_info(state: RunState) -> dict[str, Any]:
@@ -267,22 +266,6 @@ def _queue_employee_refresh(user: dict[str, str]) -> dict[str, Any]:
     return {"job_id": job_id, "status": "queued", "already_running": False}
 
 
-def _auto_queue_employee_refresh(user: dict[str, str]) -> None:
-    """Queue the first read of the employee list, at most once per process.
-
-    "At most once" matters: whoever is looking at the run screen polls this,
-    and an unconditional retry would turn an iERP that is down into a login
-    attempt every second. One automatic try; after that the read is the user's
-    to ask for, with the failure in front of them.
-    """
-    global _auto_employee_refresh_tried
-    with _registry_lock:
-        if _auto_employee_refresh_tried:
-            return
-        _auto_employee_refresh_tried = True
-    _queue_employee_refresh(user)
-
-
 def cfg_for_jobs() -> AppConfig:
     """Config for work running on the queue worker, outside any request."""
     return load_config()
@@ -367,6 +350,18 @@ def _parse_erp_date(value: str, date_format: str, field_name: str) -> datetime:
                 f"format, for example 01-Nov-2026. Received: {value!r}."
             ),
         ) from exc
+
+
+class RestoredEmployee(BaseModel):
+    """One entry as a browser kept it. Only these two fields are read; the code
+    and name are re-derived from the label by this server."""
+
+    value: str = Field(default="", max_length=120)
+    label: str = Field(..., max_length=200)
+
+
+class RestoreEmployeesRequest(BaseModel):
+    employees: list[RestoredEmployee] = Field(..., max_length=20000)
 
 
 class LoginRequest(BaseModel):
@@ -533,21 +528,17 @@ def create_app() -> FastAPI:
         }
 
     @api.get("/employees")
-    def list_employees(user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
+    def list_employees() -> dict[str, Any]:
         """iERP's Name list for the run screen's picker, from the cache.
 
-        Reading it from iERP needs a browser session, so it is never fetched
-        inside a request: every verification run refreshes it for free, and a
-        read is queued for the worker to do.
-
-        On a host with no persistent disk the cache is empty after every
-        restart, which on the free plan is every morning. Rather than show an
-        empty picker and a button, the first caller to find it empty queues the
-        read, so the list is already on its way while they fill in the dates.
+        This only reads. It used to queue an iERP read when it found the cache
+        empty, which turned opening the run screen into a browser session that
+        held the one ERP login for minutes - so a run started moments later sat
+        behind it for no reason. Asking for the list is now never enough to
+        start one: the caller decides, and usually does not need to, because a
+        browser that already has the list can hand it straight back.
         """
         data = employee_directory.load(cfg())
-        if not data["count"]:
-            _auto_queue_employee_refresh(user)
         job = _employee_jobs.get(_latest_employee_job or "")
         return {
             "employees": data["employees"],
@@ -556,11 +547,35 @@ def create_app() -> FastAPI:
             "refresh": {k: v for k, v in (job or {}).items() if k != "log"},
         }
 
+    @api.post("/employees/restore")
+    def restore_employees(body: RestoreEmployeesRequest) -> dict[str, Any]:
+        """Refill the cache from a copy a browser still has.
+
+        A host with no disk loses this list on every restart, and reading it
+        back from iERP costs a full login - minutes, during which no
+        verification can run. But whoever is looking at the run screen usually
+        still has the list, so the cheap fix is to let them give it back.
+
+        The entries are rebuilt here from the label alone, so the ERP code and
+        name come from this server's own parsing rather than being taken on
+        trust. Nothing is decided from this list either: a run matches the
+        chosen value against iERP's real dropdown and refuses anything
+        ambiguous, so a wrong entry cannot send a run to the wrong person.
+        """
+        pairs = [(e.value, e.label) for e in body.employees if e.label.strip()]
+        if not pairs:
+            raise HTTPException(status_code=400, detail="No employees were sent.")
+        result = employee_directory.save(cfg(), pairs)
+        logger.info("Employee list restored from a browser: %d entries.", result["count"])
+        return {"count": result["count"], "fetched_at": result["fetched_at"]}
+
     @api.post("/employees/refresh")
     def refresh_employees(user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
-        """Queue a re-read of iERP's Name list. Returns at once; poll /employees."""
-        global _auto_employee_refresh_tried
-        _auto_employee_refresh_tried = True  # asked for by hand; no automatic one as well
+        """Queue a re-read of iERP's Name list. Returns at once; poll /employees.
+
+        This drives a browser, so it waits for the one ERP worker and will sit
+        behind any verification run. Only ask for it when nobody has the list.
+        """
         return _queue_employee_refresh(user)
 
     @api.post("/run")

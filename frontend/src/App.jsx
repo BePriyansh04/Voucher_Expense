@@ -252,10 +252,26 @@ function RunScreen({ user, onSignOut }) {
   async function loadEmployees() {
     try {
       const data = await api.employees();
+
+      // A host with no disk loses its copy on every restart. Reading it back
+      // from iERP costs a full login, and holds the one ERP worker for minutes
+      // - so a run started just afterwards waits behind it. When this browser
+      // still has the list, hand it back instead: instant, and no iERP trip.
+      const stored = readStoredEmployees();
+      if (!data.count && stored.employees.length) {
+        try {
+          const restored = await api.restoreEmployees(stored.employees);
+          setEmployees(stored.employees);
+          setEmployeeMeta({ count: restored.count, fetched_at: restored.fetched_at, refresh: {} });
+          return { ...data, count: restored.count, employees: stored.employees };
+        } catch {
+          // Fall through: showing this browser's copy still beats nothing.
+        }
+      }
+
       applyEmployees(data);
-      // The server starts a read by itself when it has no cached list, which on
-      // a host without a disk is after every restart. Follow that read rather
-      // than showing a "Load employee list" button for work already going.
+      // Follow a read that is already going, rather than offering a button for
+      // work in progress.
       const state = data?.refresh?.status;
       if (!data.count && (state === "queued" || state === "running") && !loadingEmployees) {
         watchEmployeeRefresh();
@@ -553,8 +569,8 @@ function RunScreen({ user, onSignOut }) {
                   </button>
                   <span className="employee-note">
                     {loadingEmployees
-                      ? "Signing in to iERP to read the Name list. On a small server this takes a few minutes, and it waits for any run in progress."
-                      : "Not loaded yet. Any verification run also fills this in."}
+                      ? "Signing in to iERP to read the Name list. On a small server this takes a few minutes, and no verification can run until it finishes."
+                      : "Nobody has this list yet, so reading it needs one iERP login. After that your browser keeps a copy and the picker is instant. Any verification run also fills it in."}
                   </span>
                 </>
               )}

@@ -41,7 +41,22 @@ def capture_dom_inventory(page: Any, label: str, logs_dir: Path) -> Path:
     """Save sanitized interactive element attributes for selector verification.
 
     Never captures password values or session tokens.
+
+    Never raises, either. This is called *while building an error message* -
+    "iERP rejected the login, inspect this dump" - and reading the DOM runs
+    JavaScript in the page. If iERP is mid-navigation at that moment, which
+    after a rejected Sign In it often is, that read fails. Letting it throw
+    replaced a clear explanation with "Execution context was destroyed", so
+    the one thing meant to explain the failure was hiding it.
     """
+    try:
+        return _capture_dom_inventory(page, label, logs_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not capture a DOM dump for %s: %s", label, exc)
+        return Path(f"(no DOM dump: the page was navigating - {type(exc).__name__})")
+
+
+def _capture_dom_inventory(page: Any, label: str, logs_dir: Path) -> Path:
     logs_dir.mkdir(parents=True, exist_ok=True)
     safe_label = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in label)
     out_path = logs_dir / f"dom_inventory_{safe_label}.json"

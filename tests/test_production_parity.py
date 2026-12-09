@@ -712,3 +712,32 @@ def test_a_finished_batch_is_not_reported_as_stopped(monkeypatch) -> None:
     assert main._unpack_batch_result(0) == (0, False)
     assert main._unpack_batch_result(-1) == (0, True)
     assert main._unpack_batch_result(-4) == (3, True)
+
+
+def test_a_dom_dump_that_fails_does_not_replace_the_real_error(tmp_path) -> None:
+    """The DOM dump exists to explain a failure. It runs JavaScript in the page,
+    and after a rejected Sign In iERP is often mid-navigation, so that read can
+    fail - which used to surface "Execution context was destroyed" in place of
+    "iERP rejected the login". The explanation must never become the error.
+    """
+    from erp.erp_client import capture_dom_inventory
+
+    class NavigatingPage:
+        def evaluate(self, _script):
+            raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+    result = capture_dom_inventory(NavigatingPage(), "login_rejected", tmp_path)
+    assert "no DOM dump" in str(result)
+    assert "navigating" in str(result)
+
+
+def test_a_working_dom_dump_is_still_written(tmp_path) -> None:
+    from erp.erp_client import capture_dom_inventory
+
+    class GoodPage:
+        def evaluate(self, _script):
+            return {"url": "https://ierp/login.aspx", "title": "Login", "element_count": 2, "elements": []}
+
+    out = capture_dom_inventory(GoodPage(), "login_rejected", tmp_path)
+    assert out.exists()
+    assert "login.aspx" in out.read_text(encoding="utf-8")

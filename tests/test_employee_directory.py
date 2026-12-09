@@ -116,7 +116,6 @@ def client(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(server, "_waiting", [])
     monkeypatch.setattr(server, "_employee_jobs", {})
     monkeypatch.setattr(server, "_latest_employee_job", None)
-    monkeypatch.setattr(server, "_auto_employee_refresh_tried", False)
     users.set_user("asha", "asha-pass-1", "Asha Verma")
     with TestClient(server.create_app()) as c:
         res = c.post("/api/auth/login", json={"username": "asha", "password": "asha-pass-1"})
@@ -131,11 +130,7 @@ def test_employee_list_needs_sign_in(tmp_path, monkeypatch) -> None:
         assert anon.post("/api/employees/refresh").status_code == 401
 
 
-def test_endpoint_serves_the_cached_list(client: TestClient, tmp_path: Path, monkeypatch) -> None:
-    # An empty cache makes the endpoint queue a read of its own, so stub the
-    # iERP trip out; what this test is about is what the endpoint serves.
-    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
-                        lambda cfg, progress=None: {"count": 0, "fetched_at": ""})
+def test_endpoint_serves_the_cached_list(client: TestClient, tmp_path: Path) -> None:
     empty = client.get("/api/employees").json()
     assert empty["count"] == 0 and empty["employees"] == []
 
@@ -207,50 +202,73 @@ def test_a_failed_refresh_is_reported(client: TestClient, monkeypatch) -> None:
 # ------------------------------------------------- first read with no cache
 
 
-def test_an_empty_cache_queues_its_own_read(client: TestClient, monkeypatch) -> None:
-    """A host without a persistent disk starts every restart with no cached
-    list. Asking for the list is enough to start the read; nobody has to find
-    a button first."""
-    calls: list[int] = []
+def test_asking_for_the_list_never_starts_an_erp_session(client: TestClient, monkeypatch) -> None:
+    """Opening the run screen must not cost an iERP login.
+
+    It used to: an empty cache made this endpoint queue a read, which held the
+    one ERP worker for minutes, so a run started moments later waited behind
+    it for no reason the user could see.
+    """
+    started: list[int] = []
     monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
-                        lambda cfg, progress=None: (calls.append(1), {"count": 3, "fetched_at": "now"})[1])
+                        lambda cfg, progress=None: (started.append(1), {"count": 3, "fetched_at": "now"})[1])
 
-    first = client.get("/api/employees").json()
-    assert first["count"] == 0
-    assert first["refresh"]["status"] in ("queued", "running", "completed")
-
-    for _ in range(100):
-        if client.get("/api/employees").json()["refresh"].get("status") == "completed":
-            break
-        time.sleep(0.05)
-    assert len(calls) == 1
-
-
-def test_the_automatic_read_is_tried_once_only(client: TestClient, monkeypatch) -> None:
-    """Whoever has the run screen open polls this endpoint. If iERP is down,
-    retrying on every poll would be a login attempt a second; one try, then it
-    waits to be asked."""
-    attempts: list[int] = []
-
-    def failing(cfg, progress=None):
-        attempts.append(1)
-        raise RuntimeError("iERP login failed")
-
-    monkeypatch.setattr(server.employee_directory, "refresh_from_erp", failing)
-
-    for _ in range(40):
-        client.get("/api/employees")
+    for _ in range(20):
+        body = client.get("/api/employees").json()
+        assert body["count"] == 0
         time.sleep(0.02)
-    assert len(attempts) == 1
+    assert started == [], "reading the list must not drive a browser"
 
-    # Asking by hand still works, and reports the failure.
+
+def test_a_browser_can_hand_the_list_back(client: TestClient, monkeypatch) -> None:
+    """The cheap fix for a host with no disk: whoever still has the list gives
+    it back, and no iERP login is needed at all."""
+    started: list[int] = []
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
+                        lambda cfg, progress=None: (started.append(1), {"count": 0, "fetched_at": ""})[1])
+
+    kept = [{"value": v, "label": t} for v, t in OPTIONS[1:]]  # as a browser stored them
+    res = client.post("/api/employees/restore", json={"employees": kept})
+    assert res.status_code == 200
+    assert res.json()["count"] == len(OPTIONS) - 1
+
+    body = client.get("/api/employees").json()
+    assert body["count"] == len(OPTIONS) - 1
+    assert body["employees"][0]["label"] == "AAKANKSHA SHARMA - 2329"
+    assert started == [], "restoring must not need iERP"
+
+
+def test_a_restored_list_is_re_parsed_not_taken_on_trust(client: TestClient) -> None:
+    """Only the label is used; the code, name and filter value come from this
+    server's own parsing, so a browser cannot inject a mismatched pairing."""
+    client.post("/api/employees/restore", json={"employees": [
+        {"value": "99", "label": "REAL PERSON - 2833", "code": "0000", "filter": "0000", "name": "SOMEONE ELSE"},
+    ]})
+    entry = client.get("/api/employees").json()["employees"][0]
+    assert entry["code"] == "2833" and entry["filter"] == "2833"
+    assert entry["name"] == "REAL PERSON"
+
+
+def test_restoring_nothing_is_rejected(client: TestClient) -> None:
+    assert client.post("/api/employees/restore", json={"employees": []}).status_code == 400
+
+
+def test_restore_needs_sign_in(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+    with TestClient(server.create_app()) as anon:
+        res = anon.post("/api/employees/restore", json={"employees": [{"value": "1", "label": "A - 1"}]})
+        assert res.status_code == 401
+
+
+def test_a_failed_refresh_is_reported(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
+                        lambda cfg, progress=None: (_ for _ in ()).throw(RuntimeError("iERP login failed")))
     client.post("/api/employees/refresh")
     for _ in range(100):
         state = client.get("/api/employees").json()["refresh"]
-        if state.get("status") == "failed":
+        if state.get("status") in ("completed", "failed"):
             break
         time.sleep(0.05)
-    assert len(attempts) == 2
     assert state["status"] == "failed" and "iERP login failed" in state["error"]
 
 
