@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import itertools
 import queue
 import threading
 import uuid
@@ -124,8 +125,20 @@ class RunState:
 _runs: dict[str, RunState] = {}
 _waiting: list[str] = []  # run ids in queue order (excludes the running one)
 _active_run_id: str | None = None
+# What the single worker is busy with right now, whatever kind of job it is.
+# `_active_run_id` only ever names a verification run, so on its own it cannot
+# explain why a run is waiting behind an employee-list read.
+_active_job: dict[str, str] | None = None
 _registry_lock = threading.Lock()
-_queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
+
+# Verification runs are served before employee-list reads. A run is something a
+# person asked for and is watching; the list read is a convenience this server
+# starts by itself, and it holds the one ERP login for minutes. Within the same
+# kind the order is still first-in-first-out, which verification depends on:
+# duplicate detection must see earlier vouchers before later ones.
+RUN_PRIORITY, EMPLOYEE_PRIORITY = 0, 1
+_queue: "queue.PriorityQueue[tuple[int, int, str, str]]" = queue.PriorityQueue()
+_queue_sequence = itertools.count()
 _worker: threading.Thread | None = None
 _employee_jobs: dict[str, dict[str, Any]] = {}
 _latest_employee_job: str | None = None
@@ -133,19 +146,47 @@ _auto_employee_refresh_tried = False
 
 
 def _queue_info(state: RunState) -> dict[str, Any]:
+    """Where this run is in the queue, and what it is waiting for.
+
+    "What it is waiting for" has to cover every kind of job, not just other
+    runs. The employee-list read uses the same single ERP login and can hold it
+    for minutes, so a run sitting behind one used to be shown as queued with
+    nothing running - which reads as the server being stuck.
+    """
     with _registry_lock:
         active = _runs.get(_active_run_id) if _active_run_id else None
+        job = dict(_active_job) if _active_job else None
         position = _waiting.index(state.run_id) + 1 if state.run_id in _waiting else 0
+
+    mine = job is not None and job.get("id") == state.run_id
+    running_now = None
+    if job is not None and not mine:
+        if active is not None and active.run_id != state.run_id:
+            running_now = {
+                "kind": "run",
+                "run_id": active.run_id,
+                "started_by": active.started_by,
+                "from_date": active.from_date,
+                "till_date": active.till_date,
+                "voucher_kind": active.req.voucher_kind,
+                "what": (
+                    f"{active.started_by}'s "
+                    f"{'Tour Expense' if active.req.voucher_kind == 'tour' else 'Cash Payment'} run "
+                    f"for {active.from_date} to {active.till_date}"
+                ),
+                "started_at": job.get("started_at", ""),
+            }
+        else:
+            running_now = {
+                "kind": job.get("kind", "job"),
+                "what": job.get("what", "another job"),
+                "started_at": job.get("started_at", ""),
+            }
+
     return {
         "queue_position": position,  # 1 = next to run; 0 = not waiting
-        "runs_ahead": position - 1 + (1 if active is not None else 0) if position else 0,
-        "running_now": (
-            {"run_id": active.run_id, "started_by": active.started_by,
-             "from_date": active.from_date, "till_date": active.till_date,
-             "voucher_kind": active.req.voucher_kind}
-            if active is not None and active.run_id != state.run_id
-            else None
-        ),
+        "runs_ahead": position - 1 + (1 if running_now is not None else 0) if position else 0,
+        "running_now": running_now,
     }
 
 
@@ -222,7 +263,7 @@ def _queue_employee_refresh(user: dict[str, str]) -> dict[str, Any]:
         _employee_jobs[job_id] = job
         _latest_employee_job = job_id
     _ensure_worker()
-    _queue.put(("employees", job_id))
+    _queue.put((EMPLOYEE_PRIORITY, next(_queue_sequence), "employees", job_id))
     return {"job_id": job_id, "status": "queued", "already_running": False}
 
 
@@ -269,11 +310,12 @@ def _worker_loop() -> None:
     Verification runs and employee-list refreshes share it, because both drive
     the same iERP login.
     """
-    global _active_run_id
+    global _active_run_id, _active_job
     while True:
-        kind, item_id = _queue.get()
+        _priority, _seq, kind, item_id = _queue.get()
         try:
             if kind == "employees":
+                _set_active_job(kind, item_id, "reading the employee list from iERP")
                 _execute_employee_refresh(item_id)
                 continue
             with _registry_lock:
@@ -283,6 +325,7 @@ def _worker_loop() -> None:
                 _active_run_id = item_id
             if state is None:
                 continue
+            _set_active_job(kind, item_id, "a verification run")
             state.status = "running"
             state.started_at = datetime.now().isoformat(timespec="seconds")
             state.log(f"Started (requested by {state.started_by}).")
@@ -290,7 +333,19 @@ def _worker_loop() -> None:
         finally:
             with _registry_lock:
                 _active_run_id = None
+                _active_job = None
             _queue.task_done()
+
+
+def _set_active_job(kind: str, item_id: str, what: str) -> None:
+    global _active_job
+    with _registry_lock:
+        _active_job = {
+            "kind": kind,
+            "id": item_id,
+            "what": what,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
 
 
 def _ensure_worker() -> None:
@@ -531,7 +586,7 @@ def create_app() -> FastAPI:
         who = f" of employee {req.employee.strip()}" if (req.employee or "").strip() else ""
         state.log(f"Queued by {state.started_by}: {kind_label} vouchers{who}, {state.from_date} to {state.till_date}.")
         _ensure_worker()
-        _queue.put(("run", run_id))
+        _queue.put((RUN_PRIORITY, next(_queue_sequence), "run", run_id))
         snap = state.snapshot()
         return {"run_id": run_id, "status": snap["status"], "queue_position": snap["queue_position"]}
 
@@ -550,7 +605,12 @@ def create_app() -> FastAPI:
         items.sort(key=lambda s: s["queued_at"], reverse=True)
         for item in items:
             item.pop("progress", None)
-        return {"items": items, "active_run_id": _active_run_id, "queued": len(_waiting)}
+        return {
+            "items": items,
+            "active_run_id": _active_run_id,
+            "queued": len(_waiting),
+            "busy_with": dict(_active_job) if _active_job else None,
+        }
 
     @api.get("/run/{run_id}/report")
     def download_run_report(run_id: str) -> FileResponse:

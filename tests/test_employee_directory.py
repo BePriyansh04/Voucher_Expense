@@ -252,3 +252,93 @@ def test_the_automatic_read_is_tried_once_only(client: TestClient, monkeypatch) 
         time.sleep(0.05)
     assert len(attempts) == 2
     assert state["status"] == "failed" and "iERP login failed" in state["error"]
+
+
+# -------------------------------------------- what a queued run is waiting for
+
+
+def test_a_run_behind_an_employee_read_is_told_so(client: TestClient, monkeypatch) -> None:
+    """The reported bug: "why am I queued, no one is using this?"
+
+    The employee-list read holds the same single ERP login for minutes. It was
+    invisible in the queue information, so a run waiting behind one showed as
+    queued with nothing running at all - which reads as a stuck server.
+    """
+    busy, release = threading.Event(), threading.Event()
+
+    def slow_refresh(cfg, progress=None):
+        busy.set()
+        release.wait(timeout=10)
+        return {"count": 3, "fetched_at": "now"}
+
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp", slow_refresh)
+    monkeypatch.setattr(server, "run_verification",
+                        lambda **kw: {"ok": True, "stats": {}, "report_path": "", "error": ""})
+
+    client.post("/api/employees/refresh")
+    assert busy.wait(timeout=5), "the employee read never started"
+
+    run_id = client.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "02-Dec-2026"}).json()["run_id"]
+    snap = client.get(f"/api/run/{run_id}").json()
+
+    assert snap["status"] == "queued"
+    assert snap["running_now"] is not None, "a queued run must say what is holding the queue"
+    assert snap["running_now"]["kind"] == "employees"
+    assert "employee list" in snap["running_now"]["what"]
+    assert snap["runs_ahead"] == 1
+    release.set()
+
+
+def test_a_run_jumps_ahead_of_a_queued_employee_read(client: TestClient, monkeypatch) -> None:
+    """A run is something a person asked for and is watching. The list read is a
+    convenience this server starts by itself, so it waits."""
+    order: list[str] = []
+    gate = threading.Event()
+
+    def first_job(**_kw):
+        gate.wait(timeout=10)  # hold the worker so both others queue up behind
+        order.append("first")
+        return {"ok": True, "stats": {}, "report_path": "", "error": ""}
+
+    monkeypatch.setattr(server, "run_verification", first_job)
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
+                        lambda cfg, progress=None: (order.append("employees"), {"count": 1, "fetched_at": "now"})[1])
+
+    client.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "02-Dec-2026"})
+    time.sleep(0.2)
+    client.post("/api/employees/refresh")          # queued second...
+    monkeypatch.setattr(server, "run_verification",
+                        lambda **kw: (order.append("second-run"), {"ok": True, "stats": {}, "report_path": "", "error": ""})[1])
+    client.post("/api/run", json={"from_date": "03-Dec-2026", "till_date": "04-Dec-2026"})  # ...third
+    gate.set()
+
+    for _ in range(100):
+        if len(order) >= 3:
+            break
+        time.sleep(0.05)
+    assert order == ["first", "second-run", "employees"], f"runs must go first, got {order}"
+
+
+def test_runs_still_run_in_the_order_they_were_asked_for(client: TestClient, monkeypatch) -> None:
+    """Priority must not disturb FIFO among runs: duplicate detection needs each
+    voucher checked against every earlier one."""
+    order: list[str] = []
+    gate = threading.Event()
+
+    def record(**kw):
+        if not order:
+            gate.wait(timeout=10)
+        order.append(kw["from_date"])
+        return {"ok": True, "stats": {}, "report_path": "", "error": ""}
+
+    monkeypatch.setattr(server, "run_verification", record)
+    for day in ("01-Dec-2026", "02-Dec-2026", "03-Dec-2026"):
+        client.post("/api/run", json={"from_date": day, "till_date": day})
+        time.sleep(0.05)
+    gate.set()
+
+    for _ in range(100):
+        if len(order) >= 3:
+            break
+        time.sleep(0.05)
+    assert order == ["01-Dec-2026", "02-Dec-2026", "03-Dec-2026"]

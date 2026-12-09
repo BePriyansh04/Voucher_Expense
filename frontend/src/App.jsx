@@ -680,14 +680,14 @@ function RunScreen({ user, onSignOut }) {
                 <Users size={16} />
                 <span>
                   Waiting in the queue: <strong>position {run.queue_position}</strong>
-                  {run.runs_ahead > 0 && ` (${run.runs_ahead} run${run.runs_ahead > 1 ? "s" : ""} ahead of yours)`}.
-                  {run.running_now && (
-                    <>
-                      {" "}
-                      Now running: {run.running_now.started_by}&rsquo;s{" "}
-                      {KINDS[run.running_now.voucher_kind || "cash"].title.toLowerCase()} run for{" "}
-                      {run.running_now.from_date} to {run.running_now.till_date}.
-                    </>
+                  {run.runs_ahead > 0 && ` (${run.runs_ahead} job${run.runs_ahead > 1 ? "s" : ""} ahead of yours)`}.
+                  {/* Whatever is holding the one ERP login, not only another
+                      person's run. Saying "queued" with nothing named here is
+                      what made the server look stuck. */}
+                  {run.running_now ? (
+                    <> Now running: {run.running_now.what}.</>
+                  ) : (
+                    <> Nothing else is running; yours starts in a moment.</>
                   )}{" "}
                   Your run starts automatically; you can leave this page open or come back later.
                 </span>
