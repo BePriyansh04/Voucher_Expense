@@ -90,6 +90,7 @@ class RunState:
         self.stats: dict[str, int] = {}
         self.report_path = ""
         self.error = ""
+        self.notice = ""  # finished, but with something the user must know
         self._lock = threading.Lock()
 
     def log(self, message: str) -> None:
@@ -114,6 +115,7 @@ class RunState:
                 "stats": dict(self.stats),
                 "report_available": bool(self.report_path) and Path(self.report_path).exists(),
                 "error": self.error,
+                "notice": self.notice,
             }
         snap.update(_queue_info(self))
         return snap
@@ -181,6 +183,7 @@ def _execute_run(state: RunState) -> None:
         )
         state.stats = result.get("stats", {})
         state.report_path = result.get("report_path", "")
+        state.notice = result.get("notice", "")
         if result.get("ok"):
             state.status = "completed"
         else:

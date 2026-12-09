@@ -69,3 +69,8 @@ services:
       # hands the rest back; each batch pays one more iERP login.
       - key: ERP_RESTART_BROWSER_EVERY
         value: "10"
+      # Stop the run while it still can, instead of being killed with nothing
+      # to show. At this point the run finishes its checks, writes the report
+      # for the vouchers it did, and says where it got to.
+      - key: MEMORY_STOP_PERCENT
+        value: "85"

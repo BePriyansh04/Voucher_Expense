@@ -712,7 +712,13 @@ function RunScreen({ user, onSignOut }) {
               </div>
             )}
 
-            {run.status === "completed" && (
+            {run.notice && (
+              <div className="warn-box">
+                <AlertCircle size={16} /> <span>{run.notice}</span>
+              </div>
+            )}
+
+            {run.status === "completed" && !run.notice && (
               <div className="success-box">
                 <FileSpreadsheet size={16} />
                 <span>

@@ -31,7 +31,9 @@ from modules.tour_processor import normalize_tour_record
 
 TADA_MASTER_NAME = "TADA_Rules_Master.xlsx"
 from modules.decision_engine import decide_voucher_line
+from modules import memory_guard
 from modules.excel_report import build_report_rows_from_db, generate_verification_report
+from modules.memory_guard import MemoryGuard
 from modules.master_rules import ExpenseRules, create_master_rules_workbook, load_expense_rules
 from modules.voucher_validator import validate_voucher_line
 
@@ -424,6 +426,7 @@ def _download_batch(
     start: int,
     count: int,
     inspect_dom: bool,
+    guard: MemoryGuard | None = None,
 ) -> int:
     """Open, download and queue vouchers start+1 .. start+count, reusing one
     browser page throughout. Returns the index reached, so the caller can decide
@@ -434,6 +437,12 @@ def _download_batch(
     total = len(summaries)
     end = total if not count else min(total, start + count)
     for idx in range(start + 1, end + 1):
+        # Checked between vouchers, where stopping is clean: the browser is
+        # idle, nothing is half-downloaded, and the checker can still finish
+        # what it has queued.
+        if guard is not None and guard.should_stop():
+            emit(f"Memory is nearly full ({memory_guard.describe()}); stopping after {idx - 1} voucher(s).")
+            return -(idx - 1) - 1  # negative marks "stopped early"; see run_verification
         summary = summaries[idx - 1]
         if kind == "tour":
             voucher, err = fetch_tour_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
@@ -466,6 +475,15 @@ def _download_batch(
             att_err,
         )
     return end
+
+
+def _unpack_batch_result(value: int) -> tuple[int, bool]:
+    """_download_batch returns the index it reached, or a negative number when
+    the memory guard stopped it. Negative keeps the two facts in one return
+    value without every caller unpacking a tuple it does not care about."""
+    if value < 0:
+        return -value - 1, True
+    return value, False
 
 
 def _noop_progress(_message: str) -> None:
@@ -531,6 +549,7 @@ def run_verification(
         "documents_ai_read": 0,
     }
     error_message = ""
+    stopped_note = ""
     run_voucher_ids: set[str] = set()
 
     if cfg.gemini.enabled and cfg.gemini.api_key:
@@ -575,6 +594,12 @@ def run_verification(
         # memory to spare should do.
         batch_size = max(0, cfg.erp.restart_browser_every)
         done, total = 0, 0
+        stopped_early = False
+        stopped_note = ""
+        guard = MemoryGuard(cfg.erp.memory_stop_percent / 100)
+        if guard.enabled:
+            logger.info("Memory guard on: will stop the run at %d%% of the container limit (now %s).",
+                        cfg.erp.memory_stop_percent, memory_guard.describe())
         summaries: list[Any] = []
         checker = VoucherChecker(
             cfg=cfg,
@@ -621,7 +646,9 @@ def run_verification(
                 done = _download_batch(
                     page, cfg, kind, rules, checker, stats, emit,
                     summaries=summaries, start=0, count=batch_size, inspect_dom=inspect_dom,
+                    guard=guard,
                 )
+                done, stopped_early = _unpack_batch_result(done)
 
             # Chromium's memory grows with every page it loads - measured at
             # 10-12 MB per voucher - so a long run on a small instance ends up
@@ -629,7 +656,7 @@ def run_verification(
             # all of it back; the price is one more login per batch. Vouchers
             # already done are saved, and the checker thread carries on working
             # through the restart.
-            while done < total:
+            while done < total and not stopped_early:
                 emit(
                     f"Restarting the browser to release memory ({done} of {total} vouchers done). "
                     "Nothing is lost; this is how a long run fits on a small server."
@@ -640,7 +667,16 @@ def run_verification(
                     done = _download_batch(
                         page, cfg, kind, rules, checker, stats, emit,
                         summaries=summaries, start=done, count=batch_size, inspect_dom=inspect_dom,
+                        guard=guard,
                     )
+                    done, stopped_early = _unpack_batch_result(done)
+
+            if stopped_early:
+                stopped_note = guard.reason() + (
+                    f" {done} of {total} vouchers were checked - run the same dates again to carry on "
+                    "from there." if done < total else ""
+                )
+                emit(stopped_note)
 
             # Browser is closed here; only checking can still be in progress.
             checker.finish()
@@ -680,6 +716,10 @@ def run_verification(
         "stats": stats,
         "report_path": str(report_path),
         "error": "",
+        # Set when the memory guard ended the run early. Not an error: the
+        # vouchers it did reach are checked and in the report, and saying so
+        # is the whole point of stopping instead of being killed.
+        "notice": stopped_note,
     }
 
 

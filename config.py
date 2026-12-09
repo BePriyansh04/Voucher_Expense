@@ -37,6 +37,7 @@ class ERPConfig:
     download_timeout_ms: int
     block_heavy_resources: bool
     restart_browser_every: int
+    memory_stop_percent: int
 
     def __repr__(self) -> str:
         return (
@@ -207,6 +208,11 @@ def load_config(
         # machine with memory to spare.
         restart_browser_every=max(0, int(os.getenv("ERP_RESTART_BROWSER_EVERY") or
                                          erp_raw.get("restart_browser_every", 0))),
+        # Stop the run when the container is this full, rather than be killed
+        # for going over. Only has an effect where there is a limit to read,
+        # so it is inert on a laptop. 0 turns it off.
+        memory_stop_percent=max(0, min(99, int(os.getenv("MEMORY_STOP_PERCENT") or
+                                               erp_raw.get("memory_stop_percent", 85)))),
     )
 
     storage_override = os.getenv("STORAGE_DIR", "").strip()

@@ -383,9 +383,27 @@ What the code does about it:
   (`LAUNCH_ARGS` in `erp/erp_client.py`), fonts and video are not fetched, and
   `GEMINI_MAX_CONCURRENCY` is 2 so fewer documents are held at once.
 
+- **The run stops itself before the host kills it.** `MEMORY_STOP_PERCENT`
+  (85 on Render) is checked between vouchers against the container's own
+  cgroup reading - the number the host actually enforces, Chromium included.
+  At that point the run finishes the checks it has queued, writes the report
+  for the vouchers it did reach, and says where it got to, instead of
+  disappearing. Run the same dates again to carry on. Outside a container
+  there is no limit to read and the guard turns itself off, so a laptop is
+  unaffected.
+
+**It is not the employee dropdown.** That was the obvious suspect - the
+trouble appeared around the same release - so the pre-dropdown commit
+(`06b113f`) was checked out and profiled on the same 15 vouchers: it peaked at
+**756 MB**, *higher* than today's 644 MB, because it had none of the trimming
+above. The dropdown is not what made runs fail; a bigger date range is the
+likelier difference.
+
 **On paying to fix it:** Render's Starter plan is also 512 MB. It buys CPU, so
-runs get faster, but it does **not** raise the memory ceiling and will not stop
-the crash on its own. The plan that does is one with 2 GB.
+runs get faster, but it does **not** raise the memory ceiling. With the memory
+guard a free instance now produces a usable report every time instead of
+crashing - it just takes several runs to get through a long date range. The
+plan that removes the limit altogether is one with 2 GB.
 
 Images **are** still fetched, and must be. iERP's attach-document control is an
 `<img>`; an image whose request was aborted collapses to zero size, Playwright

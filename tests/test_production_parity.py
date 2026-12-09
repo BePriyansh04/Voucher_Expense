@@ -590,3 +590,125 @@ def test_the_postgres_driver_is_installed() -> None:
     reqs = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
     assert "psycopg" in reqs
     __import__("psycopg")
+
+
+# ---------------------------------------------------------------------------
+# Stopping instead of being killed
+# ---------------------------------------------------------------------------
+
+
+def _cgroup(tmp_path, used_mb, limit_mb):
+    """A fake cgroup v2 directory reporting this usage against this limit."""
+    (tmp_path / "memory.current").write_text(str(used_mb * 1048576), encoding="utf-8")
+    (tmp_path / "memory.max").write_text(str(limit_mb * 1048576), encoding="utf-8")
+    return tmp_path
+
+
+def test_memory_reading_comes_from_the_limit_the_host_enforces(tmp_path, monkeypatch) -> None:
+    from modules import memory_guard
+
+    cg = _cgroup(tmp_path, used_mb=384, limit_mb=512)
+    monkeypatch.setattr(memory_guard, "_V2_USAGE", cg / "memory.current")
+    monkeypatch.setattr(memory_guard, "_V2_LIMIT", cg / "memory.max")
+
+    assert memory_guard.usage_fraction() == pytest.approx(0.75)
+    assert "384 MB of 512 MB (75%)" == memory_guard.describe()
+
+
+def test_no_limit_means_the_guard_does_nothing(tmp_path, monkeypatch) -> None:
+    """On a laptop there is no cgroup limit, and nothing is going to kill the
+    run, so the guard must stay out of the way entirely."""
+    from modules import memory_guard
+    from modules.memory_guard import MemoryGuard
+
+    missing = tmp_path / "nope"
+    for name in ("_V2_USAGE", "_V2_LIMIT", "_V1_USAGE", "_V1_LIMIT"):
+        monkeypatch.setattr(memory_guard, name, missing)
+
+    assert memory_guard.usage_fraction() is None
+    guard = MemoryGuard(0.85)
+    assert guard.enabled is False
+    assert guard.should_stop() is False
+
+
+def test_unlimited_cgroup_is_treated_as_no_limit(tmp_path, monkeypatch) -> None:
+    """cgroup v2 writes the word "max" when there is no cap; reading that as a
+    number would make the guard think the container was always empty."""
+    from modules import memory_guard
+
+    (tmp_path / "memory.current").write_text("12345", encoding="utf-8")
+    (tmp_path / "memory.max").write_text("max", encoding="utf-8")
+    monkeypatch.setattr(memory_guard, "_V2_USAGE", tmp_path / "memory.current")
+    monkeypatch.setattr(memory_guard, "_V2_LIMIT", tmp_path / "memory.max")
+
+    assert memory_guard.read_usage() is None
+
+
+def test_guard_trips_only_once_the_threshold_is_crossed(tmp_path, monkeypatch) -> None:
+    from modules import memory_guard
+    from modules.memory_guard import MemoryGuard
+
+    cg = _cgroup(tmp_path, used_mb=400, limit_mb=512)  # 78%
+    monkeypatch.setattr(memory_guard, "_V2_USAGE", cg / "memory.current")
+    monkeypatch.setattr(memory_guard, "_V2_LIMIT", cg / "memory.max")
+
+    guard = MemoryGuard(0.85)
+    assert guard.enabled is True
+    assert guard.should_stop() is False
+
+    (cg / "memory.current").write_text(str(450 * 1048576), encoding="utf-8")  # 88%
+    assert guard.should_stop() is True
+    assert "88%" in guard.reason()
+    assert "report" in guard.reason().lower()
+
+
+def test_a_full_container_stops_the_batch_and_says_where_it_got_to(monkeypatch) -> None:
+    """The point of the guard: a run that would have been killed at voucher 4
+    instead ends at voucher 3, with those three checked and reportable."""
+    import main
+
+    summaries = [SimpleNamespace(voucher_no=f"V{i}", voucher_id=str(i)) for i in range(1, 11)]
+    monkeypatch.setattr(
+        main, "fetch_voucher_detail_isolated",
+        lambda page, cfg, summary, inspect_dom=False: (summary, ""),
+    )
+    monkeypatch.setattr(main, "download_voucher_attachments", lambda page, cfg, voucher: [])
+    monkeypatch.setattr(main, "normalize_voucher_record", lambda voucher: [voucher])
+    monkeypatch.setattr(main.memory_guard, "describe", lambda: "440 MB of 512 MB (86%)")
+
+    class FullAfterThree:
+        """Fine for three vouchers, then over the line."""
+        enabled = True
+        stopped_at_fraction = 0.86
+
+        def __init__(self):
+            self.checks = 0
+
+        def should_stop(self):
+            self.checks += 1
+            return self.checks > 3
+
+        def reason(self):
+            return "Stopped early:"
+
+    checker = _FakeChecker()
+    result = main._download_batch(
+        object(), SimpleNamespace(), "cash", SimpleNamespace(tada=None), checker,
+        {"attachments_downloaded": 0}, lambda _m: None,
+        summaries=summaries, start=0, count=0, inspect_dom=False, guard=FullAfterThree(),
+    )
+
+    reached, stopped = main._unpack_batch_result(result)
+    assert stopped is True
+    assert reached == 3, "the vouchers before the stop must still count as done"
+    assert len(checker.submitted) == 3, "every downloaded voucher is still queued for checking"
+
+
+def test_a_finished_batch_is_not_reported_as_stopped(monkeypatch) -> None:
+    """The negative-number signal must not be confused with a normal finish."""
+    import main
+
+    assert main._unpack_batch_result(10) == (10, False)
+    assert main._unpack_batch_result(0) == (0, False)
+    assert main._unpack_batch_result(-1) == (0, True)
+    assert main._unpack_batch_result(-4) == (3, True)
