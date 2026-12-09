@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 import api.server as server
 from erp.erp_client import click_postback, describe_page
@@ -273,3 +276,153 @@ def test_wait_visible_reports_hidden_elements(monkeypatch) -> None:
     page_hidden = SimpleNamespace(locator=lambda s: SimpleNamespace(first=Loc(False)))
     assert wait_visible(page_visible, "a", 10) is True
     assert wait_visible(page_hidden, "a", 10) is False
+
+
+# ---------------------------------------------------------------------------
+# Surviving a small, slow host
+#
+# Render replaces an instance whose health check does not answer in five
+# seconds. Every restart ends the run that was going and empties the in-memory
+# queue, so what matters is that nothing the host polls can ever be slow.
+# ---------------------------------------------------------------------------
+
+
+def test_health_check_touches_nothing_slow(monkeypatch) -> None:
+    """The health endpoint must not read config, package metadata or disk.
+
+    Those are the things that get slow exactly when the host is struggling,
+    which is when a wrong answer here costs the service a restart.
+    """
+    import api.server as server
+
+    def explode(*_a, **_kw):  # pragma: no cover - the point is that it is not called
+        raise AssertionError("the health check did real work")
+
+    monkeypatch.setattr(server, "load_config", explode)
+    monkeypatch.setattr(server, "environment_report", explode)
+
+    with TestClient(server.create_app()) as c:
+        body = c.get("/api/health").json()
+    assert body["status"] == "ok"
+    assert body["started_at"]
+
+
+def test_health_check_answers_while_the_worker_is_busy(tmp_path, monkeypatch) -> None:
+    """A run holds the single ERP worker for minutes. The health check shares a
+    process with it, so prove it still answers rather than queueing behind it.
+    """
+    import api.auth as auth
+    import api.server as server
+    import api.users as users
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("ERP_USERNAME", "u")
+    monkeypatch.setenv("ERP_PASSWORD", "p")
+    monkeypatch.setattr(users, "USERS_FILE", tmp_path / "users.json")
+    monkeypatch.setattr(auth, "_SECRET_FILE", tmp_path / ".secret")
+    monkeypatch.setattr(server, "_runs", {})
+    monkeypatch.setattr(server, "_waiting", [])
+    users.set_user("asha", "asha-pass-1", "Asha Verma")
+
+    busy, release = threading.Event(), threading.Event()
+
+    def slow_run(**_kw):
+        busy.set()
+        release.wait(timeout=30)
+        return {"ok": True, "stats": {}, "report_path": "", "error": ""}
+
+    monkeypatch.setattr(server, "run_verification", slow_run)
+    try:
+        with TestClient(server.create_app()) as c:
+            token = c.post("/api/auth/login", json={"username": "asha", "password": "asha-pass-1"})
+            c.headers.update({"Authorization": f"Bearer {token.json()['access_token']}"})
+            c.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "02-Dec-2026"})
+            assert busy.wait(timeout=10), "the run never started"
+
+            started = time.perf_counter()
+            res = c.get("/api/health")
+            took = time.perf_counter() - started
+        assert res.status_code == 200
+        # Render's limit is 5s; anything near it means the check is sharing a
+        # queue with the run.
+        assert took < 1.0, f"health check took {took:.2f}s while a run was going"
+    finally:
+        release.set()
+
+
+def test_a_forgotten_run_id_explains_the_restart() -> None:
+    """After a restart the UI is still polling an id this process never had.
+    "Not found" sends people looking for a bug in the id; the restart is the
+    answer."""
+    import api.server as server
+
+    detail = server._lost_run_detail("abc123")
+    assert "abc123" in detail
+    assert "restart" in detail.lower() and "memory" in detail.lower()
+
+
+def test_slow_mo_is_off_when_headless(monkeypatch) -> None:
+    """slow_mo pauses before every browser action so a developer can watch one
+    work. settings.json already keeps it at 0; this pins it to 0 on a headless
+    host whatever that file later says, because nobody is watching a server."""
+    from config import load_config
+
+    monkeypatch.setenv("ERP_HEADLESS", "true")
+    monkeypatch.delenv("ERP_SLOW_MO_MS", raising=False)
+    assert load_config().erp.slow_mo_ms == 0
+
+    # An explicit setting still wins, for debugging a headless run.
+    monkeypatch.setenv("ERP_SLOW_MO_MS", "50")
+    assert load_config().erp.slow_mo_ms == 50
+
+
+def test_headless_runs_drop_fonts_and_video(monkeypatch) -> None:
+    """Fonts and video are never read by the agent, so not fetching them is RAM
+    and bandwidth saved on a small instance."""
+    from config import load_config
+
+    monkeypatch.setenv("ERP_HEADLESS", "true")
+    monkeypatch.delenv("ERP_BLOCK_HEAVY_RESOURCES", raising=False)
+    assert load_config().erp.block_heavy_resources is True
+
+    monkeypatch.setenv("ERP_BLOCK_HEAVY_RESOURCES", "false")
+    assert load_config().erp.block_heavy_resources is False
+
+
+def test_the_resource_filter_keeps_documents_and_drops_images() -> None:
+    """A download is a document navigation. If the filter ever aborted those,
+    every supporting document would go missing."""
+    from erp.erp_client import BLOCKED_RESOURCE_TYPES, _block_heavy_resources
+
+    handler = {}
+
+    class FakeContext:
+        def route(self, _pattern, fn):
+            handler["fn"] = fn
+
+    _block_heavy_resources(FakeContext())
+
+    class FakeRoute:
+        def __init__(self, kind):
+            self.request = SimpleNamespace(resource_type=kind)
+            self.action = ""
+
+        def abort(self):
+            self.action = "abort"
+
+        def continue_(self):
+            self.action = "continue"
+
+    # "image" belongs in this list, not the blocked one: iERP's attach-document
+    # control is an <img>, and an aborted image collapses to zero size, so
+    # Playwright no longer sees it as visible and supporting documents cannot
+    # be downloaded. A live run failed exactly that way on 09-Dec-2026.
+    for kind in ("document", "image", "xhr", "script", "stylesheet", "fetch"):
+        route = FakeRoute(kind)
+        handler["fn"](route)
+        assert route.action == "continue", f"{kind} must still load"
+
+    for kind in BLOCKED_RESOURCE_TYPES:
+        route = FakeRoute(kind)
+        handler["fn"](route)
+        assert route.action == "abort", f"{kind} should not be fetched"

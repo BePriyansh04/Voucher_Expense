@@ -127,6 +127,7 @@ _queue: "queue.Queue[tuple[str, str]]" = queue.Queue()
 _worker: threading.Thread | None = None
 _employee_jobs: dict[str, dict[str, Any]] = {}
 _latest_employee_job: str | None = None
+_auto_employee_refresh_tried = False
 
 
 def _queue_info(state: RunState) -> dict[str, Any]:
@@ -144,6 +145,22 @@ def _queue_info(state: RunState) -> dict[str, Any]:
             else None
         ),
     }
+
+
+def _lost_run_detail(run_id: str) -> str:
+    """Why a run id the UI is polling is suddenly unknown.
+
+    Runs live in this process's memory. If the instance is restarted - which
+    the host does by itself when a health check fails or memory runs out - the
+    queue starts empty and every id the UI holds stops existing. A bare "not
+    found" sends people hunting for a bug in the id; the restart time is the
+    actual answer.
+    """
+    started = SERVER_STARTED_AT.strftime("%d %b %Y %H:%M:%S")
+    return (
+        f"No run found with id {run_id}. This server started at {started}; runs are held in "
+        "memory, so a restart ends any run that was going and forgets its id. Start the run again."
+    )
 
 
 def _execute_run(state: RunState) -> None:
@@ -176,6 +193,50 @@ def _execute_run(state: RunState) -> None:
         state.log(f"Run failed: {exc}")
     finally:
         state.finished_at = datetime.now().isoformat(timespec="seconds")
+
+
+def _queue_employee_refresh(user: dict[str, str]) -> dict[str, Any]:
+    """Put an employee-list read on the worker queue, unless one is already on it."""
+    global _latest_employee_job
+    with _registry_lock:
+        existing = _employee_jobs.get(_latest_employee_job or "")
+        if existing and existing["status"] in ("queued", "running"):
+            return {"job_id": existing["job_id"], "status": existing["status"], "already_running": True}
+
+        job_id = uuid.uuid4().hex[:12]
+        messages: list[str] = []
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued",
+            "requested_by": user["name"],
+            "queued_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": "",
+            "error": "",
+            "count": 0,
+            "messages": messages,
+            "log": lambda m: (messages.append(m), logger.info("[employees %s] %s", job_id, m))[0],
+        }
+        _employee_jobs[job_id] = job
+        _latest_employee_job = job_id
+    _ensure_worker()
+    _queue.put(("employees", job_id))
+    return {"job_id": job_id, "status": "queued", "already_running": False}
+
+
+def _auto_queue_employee_refresh(user: dict[str, str]) -> None:
+    """Queue the first read of the employee list, at most once per process.
+
+    "At most once" matters: whoever is looking at the run screen polls this,
+    and an unconditional retry would turn an iERP that is down into a login
+    attempt every second. One automatic try; after that the read is the user's
+    to ask for, with the failure in front of them.
+    """
+    global _auto_employee_refresh_tried
+    with _registry_lock:
+        if _auto_employee_refresh_tried:
+            return
+        _auto_employee_refresh_tried = True
+    _queue_employee_refresh(user)
 
 
 def cfg_for_jobs() -> AppConfig:
@@ -260,10 +321,22 @@ class LoginRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+SERVER_STARTED_AT = datetime.now()
+_environment_cache: dict[str, Any] | None = None
+
+
 def environment_report() -> dict[str, Any]:
     """What this box is actually running. Logged at startup and served by
-    /api/health, so "it works on my laptop" can be checked rather than argued:
-    compare these numbers between the two machines."""
+    /api/environment, so "it works on my laptop" can be checked rather than
+    argued: compare these numbers between the two machines.
+
+    Computed once. It describes the running process, which cannot change while
+    that process lives, and /api/health must never wait on work like this.
+    """
+    global _environment_cache
+    if _environment_cache is not None:
+        return _environment_cache
+
     import platform
 
     from importlib.metadata import PackageNotFoundError, version
@@ -275,7 +348,7 @@ def environment_report() -> dict[str, Any]:
             return "missing"
 
     c = load_config()
-    return {
+    _environment_cache = {
         "python": platform.python_version(),
         "platform": platform.system(),
         "playwright": ver("playwright"),
@@ -283,9 +356,13 @@ def environment_report() -> dict[str, Any]:
         "erp_base_url": c.erp.base_url,
         "erp_headless": c.erp.headless,
         "erp_navigation_timeout_ms": c.erp.navigation_timeout_ms,
+        "erp_slow_mo_ms": c.erp.slow_mo_ms,
+        "erp_block_heavy_resources": c.erp.block_heavy_resources,
         "gemini_model": c.gemini.model,
+        "gemini_max_concurrency": c.gemini.max_concurrency,
         "storage_dir": str(c.paths.storage_dir),
     }
+    return _environment_cache
 
 
 def create_app() -> FastAPI:
@@ -327,13 +404,26 @@ def create_app() -> FastAPI:
         return {"access_token": create_access_token(username, name), "username": username, "name": name}
 
     @app.get("/api/health")
-    def health() -> dict[str, Any]:
+    async def health() -> dict[str, Any]:
+        """Render pings this and replaces the instance if it does not answer in
+        five seconds. So it reads variables already in memory and nothing else:
+        no config file, no package metadata, no disk, and no handing the request
+        to a worker thread that a busy run could leave it queued behind. A
+        health check that does real work reports the host's load, not the app's
+        health, and takes the service down with it.
+        """
         return {
             "status": "ok",
             "active_run_id": _active_run_id,
             "queued": len(_waiting),
-            "environment": environment_report(),
+            "started_at": SERVER_STARTED_AT.isoformat(timespec="seconds"),
         }
+
+    @app.get("/api/environment")
+    def environment() -> dict[str, Any]:
+        """Versions and settings of the machine serving this, for comparing a
+        server against a laptop when the two behave differently."""
+        return {"started_at": SERVER_STARTED_AT.isoformat(timespec="seconds"), **environment_report()}
 
     # ---- signed-in users only ------------------------------------------
 
@@ -376,14 +466,21 @@ def create_app() -> FastAPI:
         }
 
     @api.get("/employees")
-    def list_employees() -> dict[str, Any]:
+    def list_employees(user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
         """iERP's Name list for the run screen's picker, from the cache.
 
         Reading it from iERP needs a browser session, so it is never fetched
-        inside a request: every verification run refreshes it for free, and
-        /employees/refresh queues an explicit read.
+        inside a request: every verification run refreshes it for free, and a
+        read is queued for the worker to do.
+
+        On a host with no persistent disk the cache is empty after every
+        restart, which on the free plan is every morning. Rather than show an
+        empty picker and a button, the first caller to find it empty queues the
+        read, so the list is already on its way while they fill in the dates.
         """
         data = employee_directory.load(cfg())
+        if not data["count"]:
+            _auto_queue_employee_refresh(user)
         job = _employee_jobs.get(_latest_employee_job or "")
         return {
             "employees": data["employees"],
@@ -395,29 +492,9 @@ def create_app() -> FastAPI:
     @api.post("/employees/refresh")
     def refresh_employees(user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
         """Queue a re-read of iERP's Name list. Returns at once; poll /employees."""
-        global _latest_employee_job
-        existing = _employee_jobs.get(_latest_employee_job or "")
-        if existing and existing["status"] in ("queued", "running"):
-            return {"job_id": existing["job_id"], "status": existing["status"], "already_running": True}
-
-        job_id = uuid.uuid4().hex[:12]
-        messages: list[str] = []
-        job: dict[str, Any] = {
-            "job_id": job_id,
-            "status": "queued",
-            "requested_by": user["name"],
-            "queued_at": datetime.now().isoformat(timespec="seconds"),
-            "finished_at": "",
-            "error": "",
-            "count": 0,
-            "messages": messages,
-            "log": lambda m: (messages.append(m), logger.info("[employees %s] %s", job_id, m))[0],
-        }
-        _employee_jobs[job_id] = job
-        _latest_employee_job = job_id
-        _ensure_worker()
-        _queue.put(("employees", job_id))
-        return {"job_id": job_id, "status": "queued", "already_running": False}
+        global _auto_employee_refresh_tried
+        _auto_employee_refresh_tried = True  # asked for by hand; no automatic one as well
+        return _queue_employee_refresh(user)
 
     @api.post("/run")
     def start_run(req: RunRequest, user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
@@ -451,7 +528,7 @@ def create_app() -> FastAPI:
         """Poll a run's status, queue position and progress log."""
         state = _runs.get(run_id)
         if state is None:
-            raise HTTPException(status_code=404, detail=f"No run found with id {run_id}.")
+            raise HTTPException(status_code=404, detail=_lost_run_detail(run_id))
         return state.snapshot()
 
     @api.get("/runs")

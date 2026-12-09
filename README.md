@@ -328,9 +328,61 @@ pause after expanding the menu is a guess that is too short on a loaded server.
 
 ### Comparing two machines
 
-`GET /api/health` reports what the box is running - Python, Playwright,
-google-genai, the ERP URL and the timeouts - and the same line is logged at
-startup. When something behaves differently, compare the two reports first.
+`GET /api/environment` reports what the box is running - Python, Playwright,
+google-genai, the ERP URL, the timeouts and the browser settings - and the same
+line is logged at startup. When something behaves differently, compare the two
+reports first.
+
+`GET /api/health` deliberately reports almost nothing. Render replaces an
+instance whose health check does not answer within five seconds, so that
+endpoint reads variables already in memory: no config file, no package
+metadata, no disk, and no handing the request to a worker thread that a busy
+run could leave it queued behind. A health check that does real work reports
+the host's load rather than the app's health, and takes the service down with
+it.
+
+## Running on a small instance
+
+Render's free plan is 512 MB of RAM and a shared tenth of a CPU, and that tenth
+has to run headless Chromium. Symptoms of being under-resourced all look like
+different bugs but are one problem:
+
+| What you see | What is happening |
+| --- | --- |
+| Email: "health check failed (timed out after 5 seconds)" | The instance was too busy to answer in time, so the host replaced it. |
+| `404` on a run the UI was polling | Runs live in memory. The restart ended the run and forgot its id. The message now says so. |
+| `502` for a minute | The replacement instance is starting. |
+| Logging in takes minutes | A tenth of a core driving a browser over the internet. |
+
+What the code does about it: Chromium launches with its unused subsystems off
+and one renderer (`LAUNCH_ARGS` in `erp/erp_client.py`), fonts and video are
+not fetched at all, and `GEMINI_MAX_CONCURRENCY` is 2 so fewer documents are
+held in memory at once.
+
+Images **are** still fetched, and must be. iERP's attach-document control is an
+`<img>`; an image whose request was aborted collapses to zero size, Playwright
+stops seeing it as visible, and no supporting document can be downloaded. A
+live run failed exactly that way while this was being tuned.
+
+None of that buys a core. If the service keeps being restarted mid-run, the
+answer is a paid instance, not more tuning.
+
+### The employee list on a host with no disk
+
+The free plan has no persistent disk, so the cached employee list is gone after
+every restart - which, with a service that sleeps after 15 idle minutes, is
+most mornings. Asking for the list is now enough to start the read: the first
+caller to find the cache empty queues it, and the picker shows that it is on
+its way. That happens once per process. If iERP is down, retrying on every poll
+would be a login attempt a second, so after one failure the read waits to be
+asked for.
+
+### Why the progress log interleaves
+
+Downloading and checking run side by side, so `Download 5` can appear before
+`Check 3`. Both streams are labelled and the run says so when it starts.
+Nothing is skipped and vouchers are still *checked* in order - duplicate
+detection depends on that.
 
 ### If a run still fails on iERP
 

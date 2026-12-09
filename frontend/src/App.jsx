@@ -219,6 +219,13 @@ function RunScreen({ user, onSignOut }) {
       const data = await api.employees();
       setEmployees(data.employees || []);
       setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
+      // The server starts a read by itself when it has no cached list, which on
+      // a host without a disk is after every restart. Follow that read rather
+      // than showing a "Load employee list" button for work already going.
+      const state = data?.refresh?.status;
+      if (!data.count && (state === "queued" || state === "running") && !loadingEmployees) {
+        watchEmployeeRefresh();
+      }
       return data;
     } catch (err) {
       if (err.status !== 401) setErrMsg(err.message);
@@ -226,16 +233,17 @@ function RunScreen({ user, onSignOut }) {
     }
   }
 
-  /** Ask iERP for the Name list. It runs on the same single worker as the
-   *  verification runs, so it may have to wait for one to finish. */
-  async function handleRefreshEmployees() {
-    setErrMsg("");
+  /** Poll until the queued iERP read finishes. It runs on the same single
+   *  worker as the verification runs, so it may wait for one to finish. */
+  async function watchEmployeeRefresh() {
     setLoadingEmployees(true);
     try {
-      await api.refreshEmployees();
       for (let i = 0; i < 240; i++) {
         await new Promise((r) => setTimeout(r, 1000));
-        const data = await loadEmployees();
+        const data = await api.employees().catch(() => null);
+        if (!data) continue;
+        setEmployees(data.employees || []);
+        setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
         const state = data?.refresh?.status;
         if (state === "completed") break;
         if (state === "failed") {
@@ -243,9 +251,19 @@ function RunScreen({ user, onSignOut }) {
           break;
         }
       }
+    } finally {
+      setLoadingEmployees(false);
+    }
+  }
+
+  /** Ask iERP for the Name list now. */
+  async function handleRefreshEmployees() {
+    setErrMsg("");
+    try {
+      await api.refreshEmployees();
+      await watchEmployeeRefresh();
     } catch (err) {
       setErrMsg(err.message);
-    } finally {
       setLoadingEmployees(false);
     }
   }
@@ -482,7 +500,7 @@ function RunScreen({ user, onSignOut }) {
                   </button>
                   <span className="employee-note">
                     {loadingEmployees
-                      ? "Signing in to iERP to read the Name list; this waits for any run in progress."
+                      ? "Signing in to iERP to read the Name list. On a small server this takes a few minutes, and it waits for any run in progress."
                       : "Not loaded yet. Any verification run also fills this in."}
                   </span>
                 </>

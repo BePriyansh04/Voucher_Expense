@@ -219,6 +219,59 @@ def describe_page(page: Any) -> str:
         return "an unreadable page"
 
 
+# Chromium starts a lot of machinery a scripted ERP session never uses. On a
+# small instance that machinery is the difference between running and being
+# killed for using too much memory, so it is all switched off.
+LAUNCH_ARGS = [
+    # Containers give Chromium a tiny /dev/shm; without this it crashes on
+    # bigger pages.
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    # One renderer for the whole session instead of one per tab.
+    "--renderer-process-limit=1",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-translate",
+    "--disable-background-timer-throttling",
+    "--mute-audio",
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+
+# Resource types this agent never looks at.
+#
+# Images are NOT in this list, and must not be: iERP's "attach document" control
+# is an <img>, and an image whose request was aborted collapses to zero size, so
+# Playwright stops seeing it as visible and no supporting document can be
+# downloaded. A live run against iERP on 09-Dec-2026 failed exactly that way.
+# Fonts and video cannot be clicked, so dropping those is safe.
+BLOCKED_RESOURCE_TYPES = {"font", "media"}
+
+
+def _block_heavy_resources(context: Any) -> None:
+    """Abort requests for fonts and video across the whole context.
+
+    Downloads are unaffected: a download is a "document" navigation that
+    Chromium hands to the download manager, not one of the types above.
+    """
+
+    def handler(route: Any) -> None:
+        try:
+            if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+                route.abort()
+            else:
+                route.continue_()
+        except Exception:  # noqa: BLE001 - a route that vanished mid-flight is harmless
+            pass
+
+    try:
+        context.route("**/*", handler)
+    except Exception as exc:  # noqa: BLE001 - never fail a run over an optimisation
+        logger.warning("Could not install the resource filter (%s); loading every resource.", exc)
+
+
 @contextmanager
 def erp_browser_session(cfg: AppConfig) -> Iterator[tuple[Any, Any]]:
     """Open an authenticated-ready Playwright Chromium browser context and page."""
@@ -227,12 +280,14 @@ def erp_browser_session(cfg: AppConfig) -> Iterator[tuple[Any, Any]]:
         browser = playwright.chromium.launch(
             headless=cfg.erp.headless,
             slow_mo=cfg.erp.slow_mo_ms,
-            # Containers give Chromium a tiny /dev/shm; without this flag it
-            # crashes on bigger pages. GPU off saves memory on small hosts.
-            args=["--disable-dev-shm-usage", "--disable-gpu"],
+            args=list(LAUNCH_ARGS),
         )
-        context = browser.new_context(accept_downloads=True)
+        # A smaller window means a smaller framebuffer. iERP's layout is a table,
+        # not a responsive design, so this changes nothing it has to find.
+        context = browser.new_context(accept_downloads=True, viewport={"width": 1280, "height": 800})
         context.set_default_timeout(cfg.erp.navigation_timeout_ms)
+        if cfg.erp.block_heavy_resources:
+            _block_heavy_resources(context)
         page = context.new_page()
         try:
             yield context, page

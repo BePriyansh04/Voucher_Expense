@@ -550,6 +550,12 @@ def run_verification(
                 # One visit per voucher: open its page, read the header, then click
                 # through to its files from that same page.
                 total = len(summaries)
+                if total:
+                    emit(
+                        "Downloading and checking run side by side, so 'Download' and 'Check' "
+                        "lines interleave: Download 5 can appear before Check 3. Every voucher "
+                        "is still checked, in order."
+                    )
                 for idx, summary in enumerate(summaries, start=1):
                     if kind == "tour":
                         voucher, err = fetch_tour_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
@@ -560,23 +566,23 @@ def run_verification(
                     att_err = err
 
                     if err:
-                        emit(f"[{idx}/{total}] {label}: ERP retrieval error - {err}")
+                        emit(f"Download [{idx}/{total}] {label}: ERP retrieval error - {err}")
                     else:
                         try:
-                            emit(f"[{idx}/{total}] {label}: downloading supporting documents...")
+                            emit(f"Download [{idx}/{total}] {label}: fetching supporting documents...")
                             downloaded_atts = download_voucher_attachments(page, cfg, voucher)
                             stats["attachments_downloaded"] += len(downloaded_atts)
                             emit(
-                                f"[{idx}/{total}] {label}: {len(downloaded_atts)} supporting "
+                                f"Download [{idx}/{total}] {label}: {len(downloaded_atts)} supporting "
                                 f"document(s) downloaded, queued for checking."
                             )
                         except Exception as exc:
                             logger.exception("Attachment download failed for %s: %s", label, exc)
                             att_err = str(exc)
-                            emit(f"[{idx}/{total}] {label}: attachment download failed - {exc}")
+                            emit(f"Download [{idx}/{total}] {label}: attachment download failed - {exc}")
 
                     checker.submit(
-                        f"[{idx}/{total}] {label}",
+                        f"Check [{idx}/{total}] {label}",
                         normalize_tour_record(voucher, rules.tada) if kind == "tour" else normalize_voucher_record(voucher),
                         downloaded_atts,
                         att_err,

@@ -116,6 +116,7 @@ def client(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(server, "_waiting", [])
     monkeypatch.setattr(server, "_employee_jobs", {})
     monkeypatch.setattr(server, "_latest_employee_job", None)
+    monkeypatch.setattr(server, "_auto_employee_refresh_tried", False)
     users.set_user("asha", "asha-pass-1", "Asha Verma")
     with TestClient(server.create_app()) as c:
         res = c.post("/api/auth/login", json={"username": "asha", "password": "asha-pass-1"})
@@ -130,7 +131,11 @@ def test_employee_list_needs_sign_in(tmp_path, monkeypatch) -> None:
         assert anon.post("/api/employees/refresh").status_code == 401
 
 
-def test_endpoint_serves_the_cached_list(client: TestClient, tmp_path: Path) -> None:
+def test_endpoint_serves_the_cached_list(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    # An empty cache makes the endpoint queue a read of its own, so stub the
+    # iERP trip out; what this test is about is what the endpoint serves.
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
+                        lambda cfg, progress=None: {"count": 0, "fetched_at": ""})
     empty = client.get("/api/employees").json()
     assert empty["count"] == 0 and empty["employees"] == []
 
@@ -196,4 +201,54 @@ def test_a_failed_refresh_is_reported(client: TestClient, monkeypatch) -> None:
         if state.get("status") in ("completed", "failed"):
             break
         time.sleep(0.05)
+    assert state["status"] == "failed" and "iERP login failed" in state["error"]
+
+
+# ------------------------------------------------- first read with no cache
+
+
+def test_an_empty_cache_queues_its_own_read(client: TestClient, monkeypatch) -> None:
+    """A host without a persistent disk starts every restart with no cached
+    list. Asking for the list is enough to start the read; nobody has to find
+    a button first."""
+    calls: list[int] = []
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp",
+                        lambda cfg, progress=None: (calls.append(1), {"count": 3, "fetched_at": "now"})[1])
+
+    first = client.get("/api/employees").json()
+    assert first["count"] == 0
+    assert first["refresh"]["status"] in ("queued", "running", "completed")
+
+    for _ in range(100):
+        if client.get("/api/employees").json()["refresh"].get("status") == "completed":
+            break
+        time.sleep(0.05)
+    assert len(calls) == 1
+
+
+def test_the_automatic_read_is_tried_once_only(client: TestClient, monkeypatch) -> None:
+    """Whoever has the run screen open polls this endpoint. If iERP is down,
+    retrying on every poll would be a login attempt a second; one try, then it
+    waits to be asked."""
+    attempts: list[int] = []
+
+    def failing(cfg, progress=None):
+        attempts.append(1)
+        raise RuntimeError("iERP login failed")
+
+    monkeypatch.setattr(server.employee_directory, "refresh_from_erp", failing)
+
+    for _ in range(40):
+        client.get("/api/employees")
+        time.sleep(0.02)
+    assert len(attempts) == 1
+
+    # Asking by hand still works, and reports the failure.
+    client.post("/api/employees/refresh")
+    for _ in range(100):
+        state = client.get("/api/employees").json()["refresh"]
+        if state.get("status") == "failed":
+            break
+        time.sleep(0.05)
+    assert len(attempts) == 2
     assert state["status"] == "failed" and "iERP login failed" in state["error"]

@@ -100,7 +100,12 @@ def _choose_option(page: Any, candidates: list[str], wanted: str, field_label: s
         dump = capture_dom_inventory(page, f"login_{field_label.lower()}_missing", cfg.paths.logs_dir)
         raise ERPLoginError(f"Could not find the {field_label} dropdown on Login.aspx. Inspect {dump}.")
 
-    tag = locator.evaluate("el => el.tagName.toLowerCase()")
+    tag = _tag_name(locator)
+    if not tag:
+        raise ERPLoginError(
+            f"The {field_label} field could not be read: Login.aspx navigated while it was being "
+            f"filled. The browser is on {describe_page(page)}."
+        )
     if tag != "select":
         locator.fill(wanted)
         return
@@ -109,9 +114,13 @@ def _choose_option(page: Any, candidates: list[str], wanted: str, field_label: s
     options: list[dict[str, str]] = []
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        options = locator.evaluate(
-            "el => Array.from(el.options).map(o => ({value: o.value, text: o.text.trim()}))"
-        )
+        try:
+            options = locator.evaluate(
+                "el => Array.from(el.options).map(o => ({value: o.value, text: o.text.trim()}))"
+            )
+        except Exception:  # noqa: BLE001 - a postback is reloading the list; look again
+            page.wait_for_timeout(500)
+            continue
         # Exact text first, so "PVT LTD" never lands on a "PVT. LTD." sibling.
         match = next((o for o in options if o["text"] == wanted.strip()), None) or next(
             (o for o in options if target in (_norm(o["text"]), _norm(o["value"]))),
@@ -131,8 +140,29 @@ def _choose_option(page: Any, candidates: list[str], wanted: str, field_label: s
     )
 
 
+def _tag_name(locator: Any) -> str:
+    """The element's tag, or "" if the page moved under us.
+
+    Reading a tag runs JavaScript in the page. If iERP happens to be navigating
+    at that moment - which it does after a Sign In postback, and far more often
+    on a slow link than on an office LAN - Chromium destroys the execution
+    context and the call raises. That is a page that moved, not a broken login,
+    so the caller gets "" and decides what to do.
+    """
+    try:
+        return str(locator.evaluate("el => el.tagName.toLowerCase()") or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not read the element's tag (%s); the page is probably navigating.", type(exc).__name__)
+        return ""
+
+
 def _fill_text_or_select(page: Any, candidates: list[str], value: str, field_label: str) -> bool:
-    """Fill a text input or select an option if the control is a <select>."""
+    """Fill a text input or select an option if the control is a <select>.
+
+    Returns False if the field could not be filled, including when the page
+    navigated mid-fill. Callers re-check the field's value afterwards, so a
+    False here becomes another attempt rather than a crash.
+    """
     if not value:
         return False
 
@@ -140,17 +170,24 @@ def _fill_text_or_select(page: Any, candidates: list[str], value: str, field_lab
     if locator is None:
         return False
 
-    tag_name = locator.evaluate("el => el.tagName.toLowerCase()")
-    if tag_name == "select":
-        try:
-            locator.select_option(label=value)
-        except Exception:
-            locator.select_option(value=value)
-        logger.debug("Selected %s option", field_label)
-        return True
+    tag_name = _tag_name(locator)
+    if not tag_name:
+        return False
 
-    locator.click()
-    locator.fill(value)
+    try:
+        if tag_name == "select":
+            try:
+                locator.select_option(label=value)
+            except Exception:  # noqa: BLE001 - some builds label options by value
+                locator.select_option(value=value)
+            logger.debug("Selected %s option", field_label)
+            return True
+
+        locator.click()
+        locator.fill(value)
+    except Exception as exc:  # noqa: BLE001 - the page moved; the caller re-checks
+        logger.debug("Could not fill %s (%s); the page is probably navigating.", field_label, type(exc).__name__)
+        return False
     logger.debug("Filled %s input", field_label)
     return True
 

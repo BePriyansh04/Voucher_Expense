@@ -8,7 +8,11 @@
 #     restart / sleep / redeploy. Download each report when the run finishes.
 #   * sign-in: one shared team account "Voucher" is built in (password hash only).
 #     To change its password, add env var APP_DEFAULT_PASSWORD in the dashboard.
-#   * 512 MB RAM: Chromium + Gemini reads are kept small (concurrency 3).
+#   * 512 MB RAM and 0.1 CPU: a shared tenth of a core has to run headless
+#     Chromium. Everything below trims what the browser loads and does, but a
+#     run is still far slower here than on a laptop, and a big date range can
+#     exhaust the memory. If the service keeps being restarted mid-run, the
+#     answer is a paid instance with a real core, not more tuning.
 services:
   - type: web
     name: voucher-verification-api
@@ -42,7 +46,7 @@ services:
       - key: GEMINI_FALLBACK_MODELS
         value: gemini-3.8-flash,gemini-3.6-flash
       - key: GEMINI_MAX_CONCURRENCY
-        value: "3"
+        value: "2"      # each parallel read holds a rendered page in RAM
       # iERP is reached over the internet from here, not an office LAN, and this
       # instance is small, so every page load is slower than on a developer's
       # laptop. Generous waits here, not a code change.
@@ -50,3 +54,11 @@ services:
         value: "120000"
       - key: ERP_DOWNLOAD_TIMEOUT_MS
         value: "120000"
+      # slow_mo pauses before every browser action so a developer can watch;
+      # on a server it is dead time. Off here, explicitly.
+      - key: ERP_SLOW_MO_MS
+        value: "0"
+      # Fonts and video are never read by the agent. Not fetching them saves
+      # RAM and bandwidth. Images stay: iERP's attach-document control is one.
+      - key: ERP_BLOCK_HEAVY_RESOURCES
+        value: "true"
