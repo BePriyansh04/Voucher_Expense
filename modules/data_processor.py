@@ -7,7 +7,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 
 from database.database import compute_dict_hash
 from erp.fetch_vouchers import VoucherRecord
@@ -72,7 +71,11 @@ class NormalizedVoucherLine:
 
 
 def _safe_float(val: Any) -> float:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    # `val != val` is true only for NaN, which is what pandas' isna() means for
+    # a float. Written out so this module does not drag pandas in: pandas costs
+    # 50 MB of resident memory, and a live run - which never reads an Excel
+    # export - would spend that for nothing on a 512 MB server.
+    if val is None or (isinstance(val, float) and val != val):
         return 0.0
     text = str(val).replace(",", "").replace("₹", "").strip()
     if not text:
@@ -197,6 +200,8 @@ def load_erp_export_rows(file_path: Path) -> list[NormalizedVoucherLine]:
     Useful for reconciliation or offline testing; primary workflow retrieves records
     directly from Desire iERP via Playwright.
     """
+    import pandas as pd  # only the offline-export path needs it; see _safe_float
+
     df = pd.read_excel(file_path)
     line_counter: dict[str, int] = {}
     lines: list[NormalizedVoucherLine] = []

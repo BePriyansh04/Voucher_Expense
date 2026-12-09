@@ -36,6 +36,7 @@ class ERPConfig:
     navigation_timeout_ms: int
     download_timeout_ms: int
     block_heavy_resources: bool
+    restart_browser_every: int
 
     def __repr__(self) -> str:
         return (
@@ -199,6 +200,13 @@ def load_config(
         # need not spend memory or bandwidth on them. Images are still fetched:
         # iERP's attach-document control is an <img> that has to be clicked.
         block_heavy_resources=_parse_bool(os.getenv("ERP_BLOCK_HEAVY_RESOURCES"), headless),
+        # Chromium's memory grows with every page it loads, so a long run on a
+        # small host is eventually killed for using too much. Closing and
+        # reopening the browser every N vouchers gives that memory back, at the
+        # cost of one extra iERP login per batch. 0 = never, which is right on a
+        # machine with memory to spare.
+        restart_browser_every=max(0, int(os.getenv("ERP_RESTART_BROWSER_EVERY") or
+                                         erp_raw.get("restart_browser_every", 0))),
     )
 
     storage_override = os.getenv("STORAGE_DIR", "").strip()

@@ -354,10 +354,38 @@ different bugs but are one problem:
 | `502` for a minute | The replacement instance is starting. |
 | Logging in takes minutes | A tenth of a core driving a browser over the internet. |
 
-What the code does about it: Chromium launches with its unused subsystems off
-and one renderer (`LAUNCH_ARGS` in `erp/erp_client.py`), fonts and video are
-not fetched at all, and `GEMINI_MAX_CONCURRENCY` is 2 so fewer documents are
-held in memory at once.
+### What it actually costs, measured
+
+A 15-voucher run was profiled on 09-Dec-2026, sampling the Python process and
+every Chromium child once a second:
+
+| | |
+| --- | --- |
+| Python process at rest, before a run | 128 MB |
+| Peak during the run, AI reading on | **725 MB** |
+| Peak during the run, AI reading off | **644 MB** |
+| Growth per voucher | 10-12 MB |
+
+The free instance has 512 MB. That is the whole explanation for a 93-voucher
+run dying at voucher 17: the browser had grown past what the host allows. AI
+reading is not the main cost - Chromium is.
+
+What the code does about it:
+
+- **The browser is reopened every `ERP_RESTART_BROWSER_EVERY` vouchers** (10 on
+  Render, 0 - never - on a laptop). Closing Chromium gives back everything it
+  had accumulated. Each batch pays one more iERP login; the voucher numbering,
+  the queue and the checker thread carry straight on across the restart.
+- **pandas is no longer imported by a live run.** It costs ~50 MB resident and
+  is only needed to read an offline Excel export, which a live run never does.
+  That took the process at rest from 128 MB to 97 MB.
+- Chromium launches with its unused subsystems off and one renderer
+  (`LAUNCH_ARGS` in `erp/erp_client.py`), fonts and video are not fetched, and
+  `GEMINI_MAX_CONCURRENCY` is 2 so fewer documents are held at once.
+
+**On paying to fix it:** Render's Starter plan is also 512 MB. It buys CPU, so
+runs get faster, but it does **not** raise the memory ceiling and will not stop
+the crash on its own. The plan that does is one with 2 GB.
 
 Images **are** still fetched, and must be. iERP's attach-document control is an
 `<img>`; an image whose request was aborted collapses to zero size, Playwright
@@ -369,13 +397,21 @@ answer is a paid instance, not more tuning.
 
 ### The employee list on a host with no disk
 
-The free plan has no persistent disk, so the cached employee list is gone after
-every restart - which, with a service that sleeps after 15 idle minutes, is
-most mornings. Asking for the list is now enough to start the read: the first
-caller to find the cache empty queues it, and the picker shows that it is on
-its way. That happens once per process. If iERP is down, retrying on every poll
-would be a login attempt a second, so after one failure the read waits to be
-asked for.
+On a laptop the list sits in `employees.json` and the picker is simply full
+when the page opens. The free plan has no persistent disk, so that file is gone
+after every restart - which, with a service that sleeps after 15 idle minutes,
+is most mornings. Two things close the gap:
+
+- **The browser keeps its own copy** (`localStorage`), so after the first load
+  the picker is full the instant the page opens, restart or not. It holds names
+  and ERP codes that every iERP user can already see, and it never leaves that
+  browser. A server with an empty cache no longer blanks a picker that is
+  already populated.
+- **The server starts the read itself** when it finds its cache empty, so
+  nobody has to find a button. That happens once per process: whoever has the
+  run screen open polls that endpoint, and retrying on every poll would turn an
+  iERP outage into a login attempt a second. After a failure, the read waits to
+  be asked for.
 
 ### Why the progress log interleaves
 

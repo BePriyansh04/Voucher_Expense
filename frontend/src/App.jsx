@@ -67,6 +67,31 @@ function StatCard({ label, value, tone }) {
 const RUN_KEY = "voucher_agent_run";
 
 /** Signed out -> sign-in page; signed in -> run screen. */
+const EMPLOYEE_STORE_KEY = "voucher.employees.v1";
+
+/** This browser's copy of the employee list. Never throws: a browser with
+ *  storage disabled, or a half-written entry, simply means no copy. */
+function readStoredEmployees() {
+  try {
+    const raw = window.localStorage.getItem(EMPLOYEE_STORE_KEY);
+    if (!raw) return { employees: [], fetched_at: "" };
+    const data = JSON.parse(raw);
+    if (!Array.isArray(data?.employees)) return { employees: [], fetched_at: "" };
+    return { employees: data.employees, fetched_at: data.fetched_at || "" };
+  } catch {
+    return { employees: [], fetched_at: "" };
+  }
+}
+
+function writeStoredEmployees(employees, fetched_at) {
+  try {
+    if (!employees?.length) return;
+    window.localStorage.setItem(EMPLOYEE_STORE_KEY, JSON.stringify({ employees, fetched_at }));
+  } catch {
+    // Storage full or blocked. The picker still works; it just reloads next time.
+  }
+}
+
 export default function App() {
   const [user, setUser] = useState(() => (session.token() ? session.user() : null));
   const [notice, setNotice] = useState("");
@@ -112,8 +137,18 @@ function RunScreen({ user, onSignOut }) {
   const [manualLogin, setManualLogin] = useState(false);
   const [voucherKind, setVoucherKind] = useState("cash");
   const [employee, setEmployee] = useState("");
-  const [employees, setEmployees] = useState([]);
-  const [employeeMeta, setEmployeeMeta] = useState({ count: 0, fetched_at: "", refresh: {} });
+  // Seeded from this browser's own copy. The server keeps its cache on disk,
+  // and the free hosting plan has no disk: every restart empties it and the
+  // picker would be blank again until a fresh iERP read finished. The list is
+  // names and ERP codes that every iERP user can already see, and it stays in
+  // this browser, so keeping a copy here costs nothing and makes the picker
+  // instant - the way it behaves on a laptop, where the file survives.
+  const [employees, setEmployees] = useState(() => readStoredEmployees().employees);
+  const [employeeMeta, setEmployeeMeta] = useState(() => ({
+    count: readStoredEmployees().employees.length,
+    fetched_at: readStoredEmployees().fetched_at,
+    refresh: {},
+  }));
   const [employeeSearch, setEmployeeSearch] = useState("");
   const [loadingEmployees, setLoadingEmployees] = useState(false);
 
@@ -217,8 +252,7 @@ function RunScreen({ user, onSignOut }) {
   async function loadEmployees() {
     try {
       const data = await api.employees();
-      setEmployees(data.employees || []);
-      setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
+      applyEmployees(data);
       // The server starts a read by itself when it has no cached list, which on
       // a host without a disk is after every restart. Follow that read rather
       // than showing a "Load employee list" button for work already going.
@@ -233,6 +267,26 @@ function RunScreen({ user, onSignOut }) {
     }
   }
 
+  /** Take the server's answer, but keep this browser's list when the server
+   *  has none: a restart empties its cache, and showing a blank picker when we
+   *  already have the names would be a step backwards. */
+  function applyEmployees(data) {
+    const fromServer = data.employees || [];
+    if (fromServer.length) {
+      setEmployees(fromServer);
+      setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
+      writeStoredEmployees(fromServer, data.fetched_at);
+      return;
+    }
+    const stored = readStoredEmployees();
+    setEmployees(stored.employees);
+    setEmployeeMeta({
+      count: stored.employees.length,
+      fetched_at: stored.fetched_at,
+      refresh: data.refresh || {},
+    });
+  }
+
   /** Poll until the queued iERP read finishes. It runs on the same single
    *  worker as the verification runs, so it may wait for one to finish. */
   async function watchEmployeeRefresh() {
@@ -242,8 +296,7 @@ function RunScreen({ user, onSignOut }) {
         await new Promise((r) => setTimeout(r, 1000));
         const data = await api.employees().catch(() => null);
         if (!data) continue;
-        setEmployees(data.employees || []);
-        setEmployeeMeta({ count: data.count, fetched_at: data.fetched_at, refresh: data.refresh || {} });
+        applyEmployees(data);
         const state = data?.refresh?.status;
         if (state === "completed") break;
         if (state === "failed") {

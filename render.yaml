@@ -62,3 +62,10 @@ services:
       # RAM and bandwidth. Images stay: iERP's attach-document control is one.
       - key: ERP_BLOCK_HEAVY_RESOURCES
         value: "true"
+      # Measured: Chromium grows about 10-12 MB per voucher. The run that died
+      # here reached voucher 17 of 93, so this instance has roughly 170 MB of
+      # headroom - a 93-voucher run would have needed about a gigabyte of it.
+      # Reopening the browser every 10 vouchers keeps the growth to ~100 MB and
+      # hands the rest back; each batch pays one more iERP login.
+      - key: ERP_RESTART_BROWSER_EVERY
+        value: "10"

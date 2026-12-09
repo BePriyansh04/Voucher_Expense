@@ -358,6 +358,7 @@ def environment_report() -> dict[str, Any]:
         "erp_navigation_timeout_ms": c.erp.navigation_timeout_ms,
         "erp_slow_mo_ms": c.erp.slow_mo_ms,
         "erp_block_heavy_resources": c.erp.block_heavy_resources,
+        "erp_restart_browser_every": c.erp.restart_browser_every,
         "gemini_model": c.gemini.model,
         "gemini_max_concurrency": c.gemini.max_concurrency,
         "storage_dir": str(c.paths.storage_dir),

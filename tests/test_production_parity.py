@@ -426,3 +426,124 @@ def test_the_resource_filter_keeps_documents_and_drops_images() -> None:
         route = FakeRoute(kind)
         handler["fn"](route)
         assert route.action == "abort", f"{kind} should not be fetched"
+
+
+# ---------------------------------------------------------------------------
+# Fitting a long run into a small instance
+#
+# Measured on a 15-voucher run: Chromium grows 10-12 MB per voucher, and the
+# whole process peaked at 725 MB. The free instance has 512 MB, which is why a
+# 93-voucher run was killed at voucher 17.
+# ---------------------------------------------------------------------------
+
+
+def test_pandas_is_not_loaded_by_a_live_run() -> None:
+    """pandas costs ~50 MB resident and is only needed to read an offline Excel
+    export, which a live iERP run never does. Importing the server must not
+    drag it in."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; import api.server; "
+        "sys.exit(1 if 'pandas' in sys.modules else 0)"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parents[1]))
+    assert result.returncode == 0, "importing api.server pulled pandas in"
+
+
+def test_the_offline_export_still_reads_excel(tmp_path) -> None:
+    """Making pandas lazy must not quietly break the path that needs it."""
+    pytest.importorskip("pandas")
+    import pandas as pd
+
+    from modules.data_processor import load_erp_export_rows
+
+    export = tmp_path / "export.xlsx"
+    pd.DataFrame([{"No": "GPV/1/26-27", "Amount": "1,200.00"}]).to_excel(export, index=False)
+    rows = load_erp_export_rows(export)
+    assert [r.voucher_no for r in rows] == ["GPV/1/26-27"]
+
+
+def test_nan_amounts_are_zero_without_pandas() -> None:
+    """_safe_float used pandas' isna(); it now tests NaN directly. Same answers."""
+    from modules.data_processor import _safe_float
+
+    assert _safe_float(float("nan")) == 0.0
+    assert _safe_float(None) == 0.0
+    assert _safe_float("1,200.50") == 1200.50
+    assert _safe_float(7) == 7.0
+
+
+class _FakeChecker:
+    def __init__(self):
+        self.submitted = []
+
+    def submit(self, label, lines, atts, err):
+        self.submitted.append(label)
+
+
+def _batch(monkeypatch, summaries, start, count):
+    """Run _download_batch over fake vouchers, with iERP stubbed out."""
+    import main
+
+    monkeypatch.setattr(
+        main, "fetch_voucher_detail_isolated",
+        lambda page, cfg, summary, inspect_dom=False: (summary, ""),
+    )
+    monkeypatch.setattr(main, "download_voucher_attachments", lambda page, cfg, voucher: [])
+    monkeypatch.setattr(main, "normalize_voucher_record", lambda voucher: [voucher])
+
+    checker = _FakeChecker()
+    reached = main._download_batch(
+        object(), SimpleNamespace(), "cash", SimpleNamespace(tada=None), checker,
+        {"attachments_downloaded": 0}, lambda _m: None,
+        summaries=summaries, start=start, count=count, inspect_dom=False,
+    )
+    return reached, checker.submitted
+
+
+def test_a_batch_covers_exactly_its_slice(monkeypatch) -> None:
+    summaries = [SimpleNamespace(voucher_no=f"V{i}", voucher_id=str(i)) for i in range(1, 8)]
+
+    reached, done = _batch(monkeypatch, summaries, start=0, count=3)
+    assert reached == 3
+    assert [d.split()[-1] for d in done] == ["V1", "V2", "V3"]
+
+    reached, done = _batch(monkeypatch, summaries, start=3, count=3)
+    assert reached == 6
+    assert [d.split()[-1] for d in done] == ["V4", "V5", "V6"]
+
+    # The last, short batch stops at the end rather than running off it.
+    reached, done = _batch(monkeypatch, summaries, start=6, count=3)
+    assert reached == 7
+    assert [d.split()[-1] for d in done] == ["V7"]
+
+
+def test_batches_number_vouchers_against_the_whole_run(monkeypatch) -> None:
+    """A voucher in the third batch is still "23 of 93", not "3 of 10" - the
+    progress log must not restart its count when the browser does."""
+    summaries = [SimpleNamespace(voucher_no=f"V{i}", voucher_id=str(i)) for i in range(1, 11)]
+    _reached, done = _batch(monkeypatch, summaries, start=6, count=2)
+    assert done[0].startswith("Check [7/10]")
+    assert done[1].startswith("Check [8/10]")
+
+
+def test_batch_size_zero_means_one_browser_for_everything(monkeypatch) -> None:
+    """A laptop with memory to spare should not pay for extra logins."""
+    summaries = [SimpleNamespace(voucher_no=f"V{i}", voucher_id=str(i)) for i in range(1, 31)]
+    reached, done = _batch(monkeypatch, summaries, start=0, count=0)
+    assert reached == 30 and len(done) == 30
+
+
+def test_recycling_is_off_by_default_and_on_for_render(monkeypatch) -> None:
+    from config import load_config
+
+    monkeypatch.delenv("ERP_RESTART_BROWSER_EVERY", raising=False)
+    assert load_config().erp.restart_browser_every == 0
+
+    monkeypatch.setenv("ERP_RESTART_BROWSER_EVERY", "10")
+    assert load_config().erp.restart_browser_every == 10
+
+    render = (Path(__file__).resolve().parents[1] / "render.yaml").read_text(encoding="utf-8")
+    assert "ERP_RESTART_BROWSER_EVERY" in render, "the deployed service must recycle the browser"

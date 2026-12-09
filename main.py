@@ -411,6 +411,63 @@ def _write_reports(
     return report_path
 
 
+def _download_batch(
+    page: Any,
+    cfg: AppConfig,
+    kind: str,
+    rules: ExpenseRules,
+    checker: "VoucherChecker",
+    stats: dict[str, int],
+    emit: ProgressFn,
+    *,
+    summaries: list[Any],
+    start: int,
+    count: int,
+    inspect_dom: bool,
+) -> int:
+    """Open, download and queue vouchers start+1 .. start+count, reusing one
+    browser page throughout. Returns the index reached, so the caller can decide
+    whether to recycle the browser and carry on.
+
+    `count` of 0 means "all the rest".
+    """
+    total = len(summaries)
+    end = total if not count else min(total, start + count)
+    for idx in range(start + 1, end + 1):
+        summary = summaries[idx - 1]
+        if kind == "tour":
+            voucher, err = fetch_tour_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
+        else:
+            voucher, err = fetch_voucher_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
+        label = voucher.voucher_no or voucher.voucher_id
+        downloaded_atts: list[DownloadedAttachment] = []
+        att_err = err
+
+        if err:
+            emit(f"Download [{idx}/{total}] {label}: ERP retrieval error - {err}")
+        else:
+            try:
+                emit(f"Download [{idx}/{total}] {label}: fetching supporting documents...")
+                downloaded_atts = download_voucher_attachments(page, cfg, voucher)
+                stats["attachments_downloaded"] += len(downloaded_atts)
+                emit(
+                    f"Download [{idx}/{total}] {label}: {len(downloaded_atts)} supporting "
+                    f"document(s) downloaded, queued for checking."
+                )
+            except Exception as exc:
+                logger.exception("Attachment download failed for %s: %s", label, exc)
+                att_err = str(exc)
+                emit(f"Download [{idx}/{total}] {label}: attachment download failed - {exc}")
+
+        checker.submit(
+            f"Check [{idx}/{total}] {label}",
+            normalize_tour_record(voucher, rules.tada) if kind == "tour" else normalize_voucher_record(voucher),
+            downloaded_atts,
+            att_err,
+        )
+    return end
+
+
 def _noop_progress(_message: str) -> None:
     """Default progress sink for the CLI, which logs and prints separately."""
 
@@ -514,6 +571,11 @@ def run_verification(
         # run takes about as long as iERP alone. The checker is a single thread, so
         # vouchers are still checked in order and duplicate detection sees every
         # earlier voucher before the next one, exactly as in a sequential run.
+        # 0 means "one browser for the whole run", which is what a laptop with
+        # memory to spare should do.
+        batch_size = max(0, cfg.erp.restart_browser_every)
+        done, total = 0, 0
+        summaries: list[Any] = []
         checker = VoucherChecker(
             cfg=cfg,
             db=db,
@@ -556,37 +618,30 @@ def run_verification(
                         "lines interleave: Download 5 can appear before Check 3. Every voucher "
                         "is still checked, in order."
                     )
-                for idx, summary in enumerate(summaries, start=1):
-                    if kind == "tour":
-                        voucher, err = fetch_tour_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
-                    else:
-                        voucher, err = fetch_voucher_detail_isolated(page, cfg, summary, inspect_dom=inspect_dom)
-                    label = voucher.voucher_no or voucher.voucher_id
-                    downloaded_atts: list[DownloadedAttachment] = []
-                    att_err = err
+                done = _download_batch(
+                    page, cfg, kind, rules, checker, stats, emit,
+                    summaries=summaries, start=0, count=batch_size, inspect_dom=inspect_dom,
+                )
 
-                    if err:
-                        emit(f"Download [{idx}/{total}] {label}: ERP retrieval error - {err}")
-                    else:
-                        try:
-                            emit(f"Download [{idx}/{total}] {label}: fetching supporting documents...")
-                            downloaded_atts = download_voucher_attachments(page, cfg, voucher)
-                            stats["attachments_downloaded"] += len(downloaded_atts)
-                            emit(
-                                f"Download [{idx}/{total}] {label}: {len(downloaded_atts)} supporting "
-                                f"document(s) downloaded, queued for checking."
-                            )
-                        except Exception as exc:
-                            logger.exception("Attachment download failed for %s: %s", label, exc)
-                            att_err = str(exc)
-                            emit(f"Download [{idx}/{total}] {label}: attachment download failed - {exc}")
-
-                    checker.submit(
-                        f"Check [{idx}/{total}] {label}",
-                        normalize_tour_record(voucher, rules.tada) if kind == "tour" else normalize_voucher_record(voucher),
-                        downloaded_atts,
-                        att_err,
+            # Chromium's memory grows with every page it loads - measured at
+            # 10-12 MB per voucher - so a long run on a small instance ends up
+            # killed by the host for using too much. Closing the browser gives
+            # all of it back; the price is one more login per batch. Vouchers
+            # already done are saved, and the checker thread carries on working
+            # through the restart.
+            while done < total:
+                emit(
+                    f"Restarting the browser to release memory ({done} of {total} vouchers done). "
+                    "Nothing is lost; this is how a long run fits on a small server."
+                )
+                with erp_browser_session(cfg) as (_context, page):
+                    emit("Logging back in to Desire iERP...")
+                    login_to_erp(page, cfg, manual_login=manual_login)
+                    done = _download_batch(
+                        page, cfg, kind, rules, checker, stats, emit,
+                        summaries=summaries, start=done, count=batch_size, inspect_dom=inspect_dom,
                     )
+
             # Browser is closed here; only checking can still be in progress.
             checker.finish()
         except ERPError as exc:
