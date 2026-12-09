@@ -15,6 +15,11 @@ PyYAML==6.0.4
 requests==2.34.2
 tenacity==9.1.4
 SQLAlchemy==2.1.9
+# Only needed when DATABASE_URL points at PostgreSQL. The code has always
+# accepted one; without the driver installed it failed at the first query,
+# which made an external database - the only way a host with no disk keeps
+# checked vouchers across a restart - impossible to actually use.
+psycopg[binary]==3.3.2
 
 # Web API & Auth
 fastapi==0.165.0

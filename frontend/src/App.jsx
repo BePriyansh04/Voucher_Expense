@@ -206,9 +206,9 @@ function RunScreen({ user, onSignOut }) {
           setRun((prev) => ({
             ...prev,
             status: "failed",
-            error:
-              "The verification service restarted, so this run was stopped. " +
-              "Lines already checked are saved; start a new run to continue.",
+            error: config?.persistent_storage
+              ? "The verification service restarted, so this run was stopped. Vouchers already checked are saved - start a new run and it carries on from where this one got to."
+              : "The verification service restarted, so this run was stopped. This server keeps nothing across a restart, so a new run starts from the beginning. Use a smaller date range, or give it a database that survives.",
           }));
         } else {
           setErrMsg(err.message);

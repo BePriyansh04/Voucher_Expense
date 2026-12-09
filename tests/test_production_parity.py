@@ -547,3 +547,46 @@ def test_recycling_is_off_by_default_and_on_for_render(monkeypatch) -> None:
 
     render = (Path(__file__).resolve().parents[1] / "render.yaml").read_text(encoding="utf-8")
     assert "ERP_RESTART_BROWSER_EVERY" in render, "the deployed service must recycle the browser"
+
+
+def test_the_ui_is_told_whether_anything_survives_a_restart(tmp_path, monkeypatch) -> None:
+    """A SQLite file is only as durable as the filesystem under it. On a
+    container with no mounted disk the database is gone after every restart, so
+    the UI must not tell people their checked vouchers are still there."""
+    import api.auth as auth
+    import api.server as server
+    import api.users as users
+
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+    monkeypatch.setattr(users, "USERS_FILE", tmp_path / "users.json")
+    monkeypatch.setattr(auth, "_SECRET_FILE", tmp_path / ".secret")
+    users.set_user("asha", "asha-pass-1", "Asha Verma")
+
+    def config_says(**env):
+        for k, v in env.items():
+            if v is None:
+                monkeypatch.delenv(k, raising=False)
+            else:
+                monkeypatch.setenv(k, v)
+        with TestClient(server.create_app()) as c:
+            token = c.post("/api/auth/login", json={"username": "asha", "password": "asha-pass-1"})
+            c.headers.update({"Authorization": f"Bearer {token.json()['access_token']}"})
+            return c.get("/api/config").json()
+
+    # Plain SQLite on a container filesystem: nothing survives.
+    assert config_says(DATABASE_URL=None, STORAGE_IS_PERSISTENT=None)["persistent_storage"] is False
+
+    # An external database does survive, and is the free way to fix it.
+    assert config_says(DATABASE_URL="postgresql+psycopg://u:p@host/db")["persistent_storage"] is True
+
+    # Or say so explicitly, for a SQLite file on a real mounted disk.
+    assert config_says(DATABASE_URL=None, STORAGE_IS_PERSISTENT="true")["persistent_storage"] is True
+
+
+def test_the_postgres_driver_is_installed() -> None:
+    """config.py has always rewritten a postgres:// URL into a psycopg one. Without
+    the driver in requirements that failed at the first query, so the only way a
+    disk-less host can keep checked vouchers was unusable."""
+    reqs = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    assert "psycopg" in reqs
+    __import__("psycopg")

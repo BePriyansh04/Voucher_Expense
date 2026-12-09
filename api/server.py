@@ -438,6 +438,13 @@ def create_app() -> FastAPI:
     def get_config() -> dict[str, Any]:
         """Everything the run screen needs to render before a run starts."""
         c = cfg()
+        # Whether anything survives a restart. A SQLite file is only as durable
+        # as the filesystem under it, and a container without a mounted disk
+        # starts empty every time - so the UI must not promise that checked
+        # vouchers are still there after a crash.
+        persistent = not str(c.paths.database_url).startswith("sqlite") or bool(
+            os.getenv("STORAGE_IS_PERSISTENT", "").strip().lower() in {"1", "true", "yes"}
+        )
         all_path = c.paths.output_dir / ALL_REPORT_FILENAME
         tour_all_path = c.paths.output_dir / TOUR_ALL_REPORT_FILENAME
         today = datetime.now()
@@ -458,6 +465,7 @@ def create_app() -> FastAPI:
                 if all_path.exists()
                 else ""
             ),
+            "persistent_storage": persistent,
             "tour_report_available": tour_all_path.exists(),
             "tour_report_modified": (
                 datetime.fromtimestamp(tour_all_path.stat().st_mtime).isoformat(timespec="seconds")
