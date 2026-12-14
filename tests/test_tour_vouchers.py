@@ -635,7 +635,7 @@ def test_a_manual_voucher_outside_jaipur_still_needs_its_ticket(rules) -> None:
     assert decide_voucher_line(report).final_decision == "DISAPPROVE"
 
 
-def test_a_manual_voucher_inside_the_same_city_does_not(rules) -> None:
+def test_a_manual_voucher_inside_jaipur_does_not(rules) -> None:
     """A local run has no ticket to show."""
     line, lines = _categorised(rules, "Manual", frm="Jaipur HO", to="Jaipur Sitapura")
     report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
@@ -674,14 +674,23 @@ def test_a_waived_voucher_is_still_checked_against_the_per_km_rate(rules) -> Non
 @pytest.mark.parametrize("frm,to", [
     ("Jaipur", "Jaipur local"),        # how it is actually typed in iERP
     ("Jaipur HO", "Jaipur Sitapura"),  # a locality is still the same city
-    ("Deesa", "Deesa"),                # employees are posted well outside Jaipur
-    ("Jodhpur Ro", "Jodhpur kailana"),
 ])
-def test_same_city_travel_anywhere_is_local(rules, frm, to) -> None:
-    """Not only Jaipur: a run inside Deesa or Jodhpur has no ticket either."""
+def test_a_public_vehicle_inside_jaipur_needs_no_ticket(rules, frm, to) -> None:
     line, lines = _categorised(rules, "Manual", frm=frm, to=to)
     report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
     assert report.supporting_doc_verification.status == "PASS"
+
+
+@pytest.mark.parametrize("frm,to", [
+    ("Deesa", "Deesa"),
+    ("Jodhpur Ro", "Jodhpur kailana"),
+])
+def test_same_city_travel_outside_jaipur_still_needs_a_ticket(rules, frm, to) -> None:
+    """The waiver is Jaipur only. A local run elsewhere is still asked for its
+    ticket, by decision rather than by oversight."""
+    line, lines = _categorised(rules, "Manual", frm=frm, to=to)
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "FAIL"
 
 
 @pytest.mark.parametrize("frm,to", [
@@ -696,3 +705,19 @@ def test_a_route_written_into_one_box_is_not_local(rules, frm, to) -> None:
     line, lines = _categorised(rules, "Manual", frm=frm, to=to)
     report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
     assert report.supporting_doc_verification.status == "FAIL"
+
+
+def test_a_personal_vehicle_inside_jaipur_still_follows_the_normal_rules(rules) -> None:
+    """The waiver is for a ticket, so it only applies where there is a ticket.
+    A personal-vehicle claim is judged on the per-km rate and its HOD approval,
+    not excused because the travel happened to be local."""
+    record = parse_tour_detail_html(
+        _detail_html(vtype="Personal Vehicle", designation="Executive", rows=[
+            dict(date="04-Dec-2026", city="B", frm="Jaipur", to="Jaipur local", st="09:00 AM",
+                 et="07:00 PM", halt=False, vehicle="personal bike", km="20", fare="67", da="0")
+        ]), "aaaa-1111", source_url=URL)
+    record.voucher_category = "Manual"
+    lines = normalize_tour_record(record, rules.tada)
+    line = next(l for l in lines if l.expense_subgroup.startswith("Personal Vehicle"))
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status != "PASS"

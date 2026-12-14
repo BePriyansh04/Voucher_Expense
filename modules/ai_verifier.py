@@ -79,7 +79,8 @@ def build_voucher_context(lines: list[Any], rules: Any) -> str:
         from modules.tada_rules import supporting_waiver
 
         waived, why = supporting_waiver(tour.get("voucher_category"),
-                                        tour.get("from_place"), tour.get("to_place"))
+                                        tour.get("from_place"), tour.get("to_place"),
+                                        tour.get("tour_voucher_type"))
         if waived:
             # Without this the model hunts for a bill that does not exist and
             # reports its absence, which then reads as a finding.

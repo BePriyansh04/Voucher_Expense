@@ -535,6 +535,7 @@ def validate_voucher_line(
             line.tour.get("voucher_category"),
             line.tour.get("from_place"),
             line.tour.get("to_place"),
+            line.tour.get("tour_voucher_type"),
         )
         if waived:
             mandatory = bill_required = pay_required = False

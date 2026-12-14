@@ -317,6 +317,9 @@ def city_category_of(place: str | None, rules: TADARules) -> str | None:
 
 SYSTEM_RAISED_CATEGORIES = {"dpms", "o&m", "om", "o & m", "o and m"}
 
+# The only travel excused from a ticket is a public-vehicle run inside Jaipur.
+HOME_CITY = "jaipur"
+
 # Words that name a part of a place rather than the place itself. "Jaipur HO"
 # and "Jaipur Local" are both Jaipur, and employees type whichever they please.
 PLACE_NOISE = {"local", "ho", "h", "o", "office", "city", "site", "plant", "depot",
@@ -351,7 +354,7 @@ def names_a_route(place: str | None) -> bool:
 
 
 def is_local_journey(from_place: str | None, to_place: str | None) -> bool:
-    """Both ends in the same city.
+    """Both ends inside Jaipur.
 
     Matching is on the leading place word, so "Jaipur HO" to "Jaipur Sitapura"
     is local - Sitapura is part of Jaipur, and a locality name should not force
@@ -366,11 +369,17 @@ def is_local_journey(from_place: str | None, to_place: str | None) -> bool:
     a, b = place_tokens(from_place), place_tokens(to_place)
     if not a or not b:
         return False
-    return a[0] == b[0]
+    return a[0] == b[0] == HOME_CITY
+
+
+def is_public_vehicle(voucher_type: str | None) -> bool:
+    """Only a public-vehicle claim has a ticket to be excused from. A personal
+    or company vehicle is judged on its own terms."""
+    return "public" in (voucher_type or "").strip().lower()
 
 
 def supporting_waiver(category: str | None, from_place: str | None,
-                      to_place: str | None) -> tuple[bool, str]:
+                      to_place: str | None, voucher_type: str | None = None) -> tuple[bool, str]:
     """Should this tour line be excused from supporting documents?
 
     Returns (waived, reason). The reason is written into the report so a
@@ -383,10 +392,10 @@ def supporting_waiver(category: str | None, from_place: str | None,
             f"Voucher Category {label}: raised from system data and paid on distance "
             "at the TA/DA rate, so no supporting document is expected."
         )
-    if cat == "manual" and is_local_journey(from_place, to_place):
-        city = (place_tokens(from_place) or [""])[0].title()
+    if (cat == "manual" and is_public_vehicle(voucher_type)
+            and is_local_journey(from_place, to_place)):
         return True, (
-            f"Voucher Category Manual, travel within {city} "
+            f"Voucher Category Manual, public vehicle within {HOME_CITY.title()} "
             f"({from_place} to {to_place}): a local run has no ticket to attach."
         )
     return False, ""
