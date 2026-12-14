@@ -109,6 +109,7 @@ export const api = {
   employees: () => request("/api/employees"),
 
   /** Queue a re-read of iERP's Name list; poll employees() for the result. */
+  stopRun: (runId) => request(`/api/run/${runId}/stop`, { method: "POST" }),
   refreshEmployees: () => request("/api/employees/refresh", { method: "POST" }),
   restoreEmployees: (employees) =>
     request("/api/employees/restore", {

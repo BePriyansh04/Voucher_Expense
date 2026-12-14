@@ -115,3 +115,51 @@ class MemoryGuard:
             f"({describe()}), and the host kills the service without warning when it goes over. "
             "The vouchers checked so far are in the report below."
         )
+
+
+class StopRequested(Exception):
+    """Raised inside a run when the person who started it asked it to stop."""
+
+
+class RunStopper:
+    """What may end a run before it has seen every voucher.
+
+    Two different things want to: the container running out of memory, and a
+    person clicking Stop. They stop the run the same way - at the top of the
+    voucher loop, so a half-downloaded voucher is never checked - but they mean
+    opposite things afterwards. Running out of memory is the host's doing and
+    leaves usable work behind; a cancel is the user's decision and leaves
+    nothing they want kept.
+
+    One object carries both so the loop has a single thing to ask.
+    """
+
+    def __init__(self, memory: MemoryGuard | None = None,
+                 cancelled: Any = None) -> None:
+        self.memory = memory
+        self._cancelled = cancelled or (lambda: False)
+        self.stopped_by = ""  # "cancel" or "memory", set when it stops a run
+
+    def cancelled(self) -> bool:
+        try:
+            return bool(self._cancelled())
+        except Exception:  # noqa: BLE001 - a broken callback must not kill the run
+            return False
+
+    def should_stop(self) -> bool:
+        # The user's decision is checked first: when both are true, what they
+        # asked for is what the run should report.
+        if self.cancelled():
+            self.stopped_by = "cancel"
+            return True
+        if self.memory is not None and self.memory.should_stop():
+            self.stopped_by = "memory"
+            return True
+        return False
+
+    def reason(self) -> str:
+        if self.stopped_by == "cancel":
+            return "Stopped at your request."
+        if self.memory is not None:
+            return self.memory.reason()
+        return "Stopped."

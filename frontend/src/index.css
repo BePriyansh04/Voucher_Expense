@@ -570,3 +570,15 @@ button:disabled {
   color: var(--muted);
   cursor: default;
 }
+
+/* Stop is destructive - it throws this run's work away - so it reads as a
+   warning without shouting like a delete button. */
+.btn-stop {
+  border-color: #e2a03f;
+  color: #a35c00;
+}
+
+.btn-stop:hover:not(:disabled) {
+  background: #fff7e6;
+  border-color: #c98a2e;
+}

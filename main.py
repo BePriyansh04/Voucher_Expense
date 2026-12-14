@@ -33,7 +33,7 @@ TADA_MASTER_NAME = "TADA_Rules_Master.xlsx"
 from modules.decision_engine import decide_voucher_line
 from modules import memory_guard
 from modules.excel_report import build_report_rows_from_db, generate_verification_report
-from modules.memory_guard import MemoryGuard
+from modules.memory_guard import MemoryGuard, RunStopper
 from modules.master_rules import ExpenseRules, create_master_rules_workbook, load_expense_rules
 from modules.voucher_validator import validate_voucher_line
 
@@ -426,7 +426,7 @@ def _download_batch(
     start: int,
     count: int,
     inspect_dom: bool,
-    guard: MemoryGuard | None = None,
+    guard: RunStopper | MemoryGuard | None = None,
 ) -> int:
     """Open, download and queue vouchers start+1 .. start+count, reusing one
     browser page throughout. Returns the index reached, so the caller can decide
@@ -441,7 +441,10 @@ def _download_batch(
         # idle, nothing is half-downloaded, and the checker can still finish
         # what it has queued.
         if guard is not None and guard.should_stop():
-            emit(f"Memory is nearly full ({memory_guard.describe()}); stopping after {idx - 1} voucher(s).")
+            if getattr(guard, "stopped_by", "") == "cancel":
+                emit(f"Stop requested; stopping after {idx - 1} voucher(s).")
+            else:
+                emit(f"Memory is nearly full ({memory_guard.describe()}); stopping after {idx - 1} voucher(s).")
             return -(idx - 1) - 1  # negative marks "stopped early"; see run_verification
         summary = summaries[idx - 1]
         if kind == "tour":
@@ -502,6 +505,7 @@ def run_verification(
     report_name: str | None = None,
     voucher_kind: str = "cash",
     employee: str | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run one end-to-end verification pass and return a result summary.
 
@@ -514,6 +518,9 @@ def run_verification(
     browser-triggered run and the scheduled run do exactly the same work.
 
     `progress` receives short human-readable status lines as the run proceeds.
+    `cancelled` is asked, between vouchers, whether the person who started this
+    run has since stopped it. A cancelled run discards its own partial results
+    so that starting again begins from the first voucher.
     """
     emit = progress or _noop_progress
 
@@ -550,6 +557,7 @@ def run_verification(
     }
     error_message = ""
     stopped_note = ""
+    was_cancelled = False
     run_voucher_ids: set[str] = set()
 
     if cfg.gemini.enabled and cfg.gemini.api_key:
@@ -596,8 +604,9 @@ def run_verification(
         done, total = 0, 0
         stopped_early = False
         stopped_note = ""
-        guard = MemoryGuard(cfg.erp.memory_stop_percent / 100)
-        if guard.enabled:
+        memory = MemoryGuard(cfg.erp.memory_stop_percent / 100)
+        guard = RunStopper(memory, cancelled)
+        if memory.enabled:
             logger.info("Memory guard on: will stop the run at %d%% of the container limit (now %s).",
                         cfg.erp.memory_stop_percent, memory_guard.describe())
         summaries: list[Any] = []
@@ -671,7 +680,11 @@ def run_verification(
                     )
                     done, stopped_early = _unpack_batch_result(done)
 
-            if stopped_early:
+            if stopped_early and guard.stopped_by == "cancel":
+                was_cancelled = True
+                emit(f"Stopping at your request after {done} of {total} voucher(s). "
+                     "Finishing the checks already under way, then discarding them...")
+            elif stopped_early:
                 stopped_note = guard.reason() + (
                     f" {done} of {total} vouchers were checked - run the same dates again to carry on "
                     "from there." if done < total else ""
@@ -680,6 +693,21 @@ def run_verification(
 
             # Browser is closed here; only checking can still be in progress.
             checker.finish()
+
+            if was_cancelled:
+                # The user did not want this work, so it is not kept. Leaving
+                # the partial results would make the next run skip every
+                # voucher this one had already reached, which is the opposite
+                # of starting again. The run has to be let finish first, or the
+                # checks still in flight would write their rows after the
+                # delete and survive it.
+                discarded = db.discard_run(run_id)
+                stopped_note = (
+                    f"Stopped at your request after {done} of {total} voucher(s). "
+                    f"{discarded} checked line(s) from this run were discarded, so running "
+                    "again starts from the first voucher."
+                )
+                emit(stopped_note)
         except ERPError as exc:
             logger.error("ERP execution halted: %s", exc)
             error_message = str(exc)
@@ -704,6 +732,20 @@ def run_verification(
 
     db.finish_run(run_id, stats)
 
+    if was_cancelled:
+        # No report: it would describe work that has just been discarded.
+        return {
+            "run_id": run_id,
+            "ok": True,
+            "cancelled": True,
+            "from_date": from_date,
+            "till_date": till_date,
+            "stats": stats,
+            "report_path": "",
+            "error": "",
+            "notice": stopped_note,
+        }
+
     report_path = _write_reports(
         cfg, run_voucher_ids, emit, report_name=report_name, voucher_kind=kind
     )
@@ -716,6 +758,7 @@ def run_verification(
         "stats": stats,
         "report_path": str(report_path),
         "error": "",
+        "cancelled": False,
         # Set when the memory guard ended the run early. Not an error: the
         # vouchers it did reach are checked and in the report, and saying so
         # is the whole point of stopping instead of being killed.

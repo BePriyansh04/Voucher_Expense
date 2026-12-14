@@ -63,7 +63,8 @@ class FakePipeline:
         return self.release.setdefault(from_date, threading.Event())
 
     def __call__(self, from_date, till_date, max_vouchers, force_reprocess, manual_login, progress, report_name,
-                 voucher_kind="cash", employee=None):
+                 voucher_kind="cash", employee=None, cancelled=None):
+        self.cancelled = cancelled
         self.kinds = getattr(self, "kinds", []) + [voucher_kind]
         self.employees = getattr(self, "employees", []) + [employee]
         with self._lock:
@@ -252,3 +253,88 @@ def test_separate_cash_and_tour_report_downloads(client: TestClient, tmp_path: P
     assert tour_res.status_code == 200
     assert tour_res.content == b"TOUR-ALL"
     assert server.TOUR_ALL_REPORT_FILENAME in tour_res.headers["content-disposition"]
+
+
+# ------------------------------------------------- stopping a run in progress
+
+
+def _wait_for(client: TestClient, run_id: str, status: str, timeout: float = 10.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        snap = client.get(f"/api/run/{run_id}").json()
+        if snap["status"] == status:
+            return snap
+        time.sleep(0.05)
+    raise AssertionError(f"run {run_id} never reached {status}: {snap}")
+
+
+def test_a_running_run_is_asked_to_stop_and_reports_itself_cancelled(client: TestClient, monkeypatch) -> None:
+    """Stop has to reach the pipeline, which only checks between vouchers. The
+    run ends as "cancelled", not "completed": it did not do what was asked."""
+    seen: dict[str, object] = {}
+    started = threading.Event()
+
+    def pipeline(**kw):
+        seen["cancelled"] = kw["cancelled"]
+        started.set()
+        for _ in range(200):           # stand in for the voucher loop
+            if kw["cancelled"]():
+                return {"ok": True, "cancelled": True, "stats": {}, "report_path": "",
+                        "error": "", "notice": "Stopped at your request after 3 of 90 voucher(s)."}
+            time.sleep(0.02)
+        raise AssertionError("the run was never told to stop")
+
+    monkeypatch.setattr(server, "run_verification", pipeline)
+    run_id = client.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "02-Dec-2026"}).json()["run_id"]
+    assert started.wait(timeout=5)
+
+    res = client.post(f"/api/run/{run_id}/stop")
+    assert res.status_code == 200
+    assert res.json()["status"] == "stopping"
+
+    snap = _wait_for(client, run_id, "cancelled")
+    assert "Stopped at your request" in snap["notice"]
+    assert snap["report_available"] is False, "a cancelled run must not offer a report"
+
+
+def test_a_queued_run_that_is_stopped_never_starts(client: TestClient, monkeypatch) -> None:
+    """Nothing to wind down - but the worker must drop it rather than run it
+    anyway when its turn comes."""
+    ran: list[str] = []
+    gate = threading.Event()
+
+    def pipeline(**kw):
+        ran.append(kw["from_date"])
+        gate.wait(timeout=10)
+        return {"ok": True, "stats": {}, "report_path": "", "error": ""}
+
+    monkeypatch.setattr(server, "run_verification", pipeline)
+    client.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "01-Dec-2026"})
+    time.sleep(0.2)
+    second = client.post("/api/run", json={"from_date": "02-Dec-2026", "till_date": "02-Dec-2026"}).json()["run_id"]
+
+    assert client.get(f"/api/run/{second}").json()["status"] == "queued"
+    assert client.post(f"/api/run/{second}/stop").json()["status"] == "cancelled"
+    gate.set()
+
+    snap = _wait_for(client, second, "cancelled")
+    assert "before it started" in snap["notice"]
+    assert "02-Dec-2026" not in ran, "a stopped run must never reach the pipeline"
+
+
+def test_stopping_a_finished_run_changes_nothing(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr(server, "run_verification",
+                        lambda **kw: {"ok": True, "stats": {}, "report_path": "", "error": ""})
+    run_id = client.post("/api/run", json={"from_date": "01-Dec-2026", "till_date": "01-Dec-2026"}).json()["run_id"]
+    _wait_for(client, run_id, "completed")
+    body = client.post(f"/api/run/{run_id}/stop").json()
+    assert body["status"] == "completed"
+    assert "nothing to stop" in body["detail"]
+
+
+def test_stopping_an_unknown_run_is_a_404(client: TestClient) -> None:
+    assert client.post("/api/run/doesnotexist/stop").status_code == 404
+
+
+def test_stop_needs_sign_in(anon: TestClient) -> None:
+    assert anon.post("/api/run/whatever/stop").status_code == 401

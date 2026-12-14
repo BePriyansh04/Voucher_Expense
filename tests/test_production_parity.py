@@ -741,3 +741,114 @@ def test_a_working_dom_dump_is_still_written(tmp_path) -> None:
     out = capture_dom_inventory(GoodPage(), "login_rejected", tmp_path)
     assert out.exists()
     assert "login.aspx" in out.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------- stopping a run on demand
+
+
+def test_a_cancel_beats_the_memory_guard_in_the_reason_given() -> None:
+    """Both can be true at once - a long run near the limit that the user then
+    stops. What they asked for is what the run should report."""
+    from modules.memory_guard import RunStopper
+
+    class AlwaysFull:
+        enabled = True
+
+        def should_stop(self):
+            return True
+
+        def reason(self):
+            return "Memory is nearly full"
+
+    stopper = RunStopper(AlwaysFull(), lambda: True)
+    assert stopper.should_stop() is True
+    assert stopper.stopped_by == "cancel"
+    assert stopper.reason() == "Stopped at your request."
+
+
+def test_the_memory_guard_still_speaks_when_nobody_cancelled() -> None:
+    from modules.memory_guard import RunStopper
+
+    class AlwaysFull:
+        enabled = True
+
+        def should_stop(self):
+            return True
+
+        def reason(self):
+            return "Memory is nearly full"
+
+    stopper = RunStopper(AlwaysFull(), lambda: False)
+    assert stopper.should_stop() is True
+    assert stopper.stopped_by == "memory"
+    assert "Memory" in stopper.reason()
+
+
+def test_a_broken_cancel_callback_does_not_kill_the_run() -> None:
+    """The callback comes from the web layer. If it ever raises, the run must
+    carry on rather than die for a reason that has nothing to do with iERP."""
+    from modules.memory_guard import RunStopper
+
+    def explode():
+        raise RuntimeError("the web layer went away")
+
+    assert RunStopper(None, explode).should_stop() is False
+
+
+def test_a_cancelled_batch_stops_between_vouchers(monkeypatch) -> None:
+    """Stopping mid-voucher would leave a half-downloaded voucher to be checked,
+    so the request is only honoured at the top of the loop."""
+    import main
+    from modules.memory_guard import RunStopper
+
+    import main as _m
+
+    monkeypatch.setattr(_m, "fetch_voucher_detail_isolated",
+                        lambda page, cfg, summary, inspect_dom=False: (summary, ""))
+    monkeypatch.setattr(_m, "download_voucher_attachments", lambda page, cfg, voucher: [])
+    monkeypatch.setattr(_m, "normalize_voucher_record", lambda voucher: [voucher])
+
+    summaries = [SimpleNamespace(voucher_no=f"V{i}", voucher_id=str(i)) for i in range(1, 11)]
+    checker = _FakeChecker()
+    stop_after = {"n": 0}
+
+    def cancelled() -> bool:
+        stop_after["n"] += 1
+        return stop_after["n"] > 2
+
+    result = main._download_batch(
+        object(), SimpleNamespace(), "cash", SimpleNamespace(tada=None), checker,
+        {"attachments_downloaded": 0}, lambda _m: None,
+        summaries=summaries, start=0, count=0, inspect_dom=False,
+        guard=RunStopper(None, cancelled),
+    )
+    reached, stopped = main._unpack_batch_result(result)
+    assert stopped is True
+    assert reached == 2
+    assert len(checker.submitted) == 2, "no voucher may be left half-downloaded"
+
+
+def test_discarding_a_run_removes_only_its_own_lines(tmp_path) -> None:
+    """A cancelled run must not leave rows behind, or the next run skips every
+    voucher it had already reached - the opposite of starting again."""
+    from database.database import VoucherDatabase
+
+    db = VoucherDatabase(f"sqlite:///{tmp_path / 'v.db'}")
+    db.start_run("keep-me")
+    db.start_run("cancel-me")
+
+    def store(run_id: str, voucher_id: str) -> None:
+        db.save_line_item_result(run_id, "new", {
+            "voucher_id": voucher_id, "line_no": 1, "voucher_no": voucher_id,
+            "source_hash": "h", "attachment_hashes": [], "policy_version": "v1",
+            "final_decision": "APPROVE", "processing_status": "completed",
+        })
+
+    store("keep-me", "V1")
+    store("cancel-me", "V2")
+    store("cancel-me", "V3")
+
+    assert db.discard_run("cancel-me") == 2
+    assert db.needs_processing("V2", 1, "h", [], "v1")[0] is True, "a discarded line is checked again"
+    assert db.needs_processing("V1", 1, "h", [], "v1")[0] is False, "another run's work is untouched"
+    assert db.discard_run("cancel-me") == 0, "discarding twice is harmless"

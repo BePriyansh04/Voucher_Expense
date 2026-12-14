@@ -11,6 +11,7 @@ import {
   LogOut,
   ShieldCheck,
   Sparkles,
+  Square,
   Users,
   XCircle,
 } from "lucide-react";
@@ -154,6 +155,7 @@ function RunScreen({ user, onSignOut }) {
 
   const [run, setRun] = useState(null);
   const [starting, setStarting] = useState(false);
+  const [stopRequested, setStopRequested] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const [geminiCheck, setGeminiCheck] = useState(null);
   const [checkingGemini, setCheckingGemini] = useState(false);
@@ -225,6 +227,20 @@ function RunScreen({ user, onSignOut }) {
   }, [run?.progress?.length]);
 
   const isRunning = ACTIVE.has(run?.status);
+  const stopping = Boolean(run?.stopping) || stopRequested;
+
+  async function handleStop() {
+    if (!run?.run_id) return;
+    setErrMsg("");
+    setStopRequested(true);
+    try {
+      await api.stopRun(run.run_id);
+      setRun(await api.getRun(run.run_id));
+    } catch (err) {
+      setErrMsg(err.message);
+      setStopRequested(false);
+    }
+  }
 
   async function handleRun() {
     setErrMsg("");
@@ -239,6 +255,7 @@ function RunScreen({ user, onSignOut }) {
         voucher_kind: voucherKind,
         employee: employee.trim() || null,
       });
+      setStopRequested(false);
       localStorage.setItem(RUN_KEY, started.run_id);
       const snapshot = await api.getRun(started.run_id);
       setRun(snapshot);
@@ -618,7 +635,13 @@ function RunScreen({ user, onSignOut }) {
               {isRunning || starting ? (
                 <>
                   <Loader2 size={16} className="spin" />{" "}
-                  {run?.status === "queued" ? "Queued..." : starting ? "Starting..." : "Running..."}
+                  {stopping
+                    ? "Stopping..."
+                    : run?.status === "queued"
+                      ? "Queued..."
+                      : starting
+                        ? "Starting..."
+                        : "Running..."}
                 </>
               ) : (
                 <>
@@ -626,6 +649,21 @@ function RunScreen({ user, onSignOut }) {
                 </>
               )}
             </button>
+
+            {isRunning ? (
+              <button
+                className="btn-secondary btn-stop"
+                onClick={handleStop}
+                disabled={stopping}
+                title={
+                  run?.status === "queued"
+                    ? "This run has not started; stopping drops it from the queue"
+                    : "Stops after the voucher now in progress, and discards what this run checked"
+                }
+              >
+                <Square size={16} /> {stopping ? "Stopping..." : "Stop"}
+              </button>
+            ) : null}
 
             <button
               className="btn-secondary"
@@ -687,9 +725,21 @@ function RunScreen({ user, onSignOut }) {
               {ACTIVE.has(run.status) && <Loader2 size={18} className="spin" />}
               {run.status === "completed" && <CheckCircle2 size={18} className="ok-icon" />}
               {run.status === "failed" && <XCircle size={18} className="fail-icon" />}
+              {run.status === "cancelled" && <Square size={18} className="fail-icon" />}
               {KINDS[run.voucher_kind || "cash"].title} run {run.run_id} — {run.from_date} to {run.till_date}
               {run.employee ? ` — employee ${run.employee}` : ""}
             </h2>
+
+            {run.status === "running" && run.stopping && (
+              <div className="warn-box">
+                <Square size={16} />
+                <span>
+                  Stopping. The voucher now in progress has to finish first - a browser step
+                  cannot be cut off halfway - and then this run's checked lines are discarded,
+                  so running again starts from the first voucher.
+                </span>
+              </div>
+            )}
 
             {run.status === "queued" && (
               <div className="queue-box">

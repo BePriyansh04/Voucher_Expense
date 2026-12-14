@@ -83,7 +83,7 @@ class RunState:
         self.till_date = req.till_date.strip()
         self.username = user["username"]
         self.started_by = user["name"]
-        self.status = "queued"  # queued | running | completed | failed
+        self.status = "queued"  # queued | running | completed | failed | cancelled
         self.queued_at = datetime.now().isoformat(timespec="seconds")
         self.started_at = ""
         self.finished_at = ""
@@ -92,7 +92,16 @@ class RunState:
         self.report_path = ""
         self.error = ""
         self.notice = ""  # finished, but with something the user must know
+        # Set when the user asks this run to stop. The run itself reads it
+        # between vouchers; nothing here interrupts a call already in flight.
+        self.stop_requested = threading.Event()
+        self.stopped_by = ""
         self._lock = threading.Lock()
+
+    def request_stop(self, who: str) -> None:
+        self.stop_requested.set()
+        if not self.stopped_by:
+            self.stopped_by = who
 
     def log(self, message: str) -> None:
         with self._lock:
@@ -117,6 +126,8 @@ class RunState:
                 "report_available": bool(self.report_path) and Path(self.report_path).exists(),
                 "error": self.error,
                 "notice": self.notice,
+                "stopping": self.stop_requested.is_set() and self.status == "running",
+                "stopped_by": self.stopped_by,
             }
         snap.update(_queue_info(self))
         return snap
@@ -220,11 +231,14 @@ def _execute_run(state: RunState) -> None:
             report_name=f"{report_prefix}_{state.run_id}.xlsx",
             voucher_kind=req.voucher_kind,
             employee=(req.employee or "").strip() or None,
+            cancelled=state.stop_requested.is_set,
         )
         state.stats = result.get("stats", {})
         state.report_path = result.get("report_path", "")
         state.notice = result.get("notice", "")
-        if result.get("ok"):
+        if result.get("cancelled"):
+            state.status = "cancelled"
+        elif result.get("ok"):
             state.status = "completed"
         else:
             state.status = "failed"
@@ -307,6 +321,13 @@ def _worker_loop() -> None:
                     _waiting.remove(item_id)
                 _active_run_id = item_id
             if state is None:
+                continue
+            if state.stop_requested.is_set():
+                # Stopped while it was still waiting, so it never runs at all.
+                state.status = "cancelled"
+                state.finished_at = datetime.now().isoformat(timespec="seconds")
+                state.notice = "Stopped before it started; nothing was fetched."
+                state.log(f"Stopped by {state.stopped_by} before it started.")
                 continue
             _set_active_job(kind, item_id, "a verification run")
             state.status = "running"
@@ -612,6 +633,33 @@ def create_app() -> FastAPI:
         if state is None:
             raise HTTPException(status_code=404, detail=_lost_run_detail(run_id))
         return state.snapshot()
+
+    @api.post("/run/{run_id}/stop")
+    def stop_run(run_id: str, user: dict[str, str] = Depends(get_current_user)) -> dict[str, Any]:
+        """Ask a run to stop. Returns at once; the run ends shortly afterwards.
+
+        A run still in the queue never starts. A run already going finishes the
+        voucher it is on - a browser step cannot be yanked out mid-navigation
+        without leaving a half-downloaded voucher behind - and then stops and
+        throws away what it had checked, so starting again begins at the first
+        voucher.
+        """
+        state = _runs.get(run_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail=_lost_run_detail(run_id))
+        if state.status in {"completed", "failed", "cancelled"}:
+            return {"run_id": run_id, "status": state.status,
+                    "detail": f"This run already {state.status}; there is nothing to stop."}
+        state.request_stop(user["name"])
+        state.log(f"Stop requested by {user['name']}.")
+        if state.status == "queued":
+            # It has not started, so there is nothing to wind down. The worker
+            # drops it when its turn comes; say so now rather than leaving the
+            # user watching a run that will never move.
+            return {"run_id": run_id, "status": "cancelled",
+                    "detail": "Stopped before it started."}
+        return {"run_id": run_id, "status": "stopping",
+                "detail": "Stopping after the voucher now in progress."}
 
     @api.get("/runs")
     def list_runs() -> dict[str, Any]:

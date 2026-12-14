@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import Engine
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now_iso() -> str:
@@ -223,6 +226,42 @@ class VoucherDatabase:
                     till_date=till_date,
                 )
             )
+
+    def discard_run(self, run_id: str) -> int:
+        """Forget the line items a run wrote. Returns how many were removed.
+
+        Used when the person who started a run stops it: they asked for the
+        work not to happen, and a half-finished pass left in place would make
+        the next run skip every voucher it had already reached. Only the stored
+        decisions go - the Excel reports of earlier runs are separate files and
+        are not touched.
+
+        A line this run re-checked that an earlier run had also checked is
+        removed too, because the row holds one result, not a history. It is
+        recomputed the next time that voucher is seen.
+
+        voucher_line_items holds only the latest result per line and does not
+        say which run wrote it, so the lines to forget are read from
+        processing_history, which does.
+        """
+        with self.engine.begin() as conn:
+            touched = conn.execute(
+                select(processing_history_tbl.c.voucher_id, processing_history_tbl.c.line_no)
+                .where(processing_history_tbl.c.run_id == run_id)
+            ).all()
+            removed = 0
+            for voucher_id, line_no in {(v, n) for v, n in touched}:
+                removed += int(conn.execute(
+                    delete(voucher_line_items_tbl).where(
+                        and_(
+                            voucher_line_items_tbl.c.voucher_id == voucher_id,
+                            voucher_line_items_tbl.c.line_no == line_no,
+                        )
+                    )
+                ).rowcount or 0)
+            conn.execute(delete(processing_history_tbl).where(processing_history_tbl.c.run_id == run_id))
+        logger.info("Discarded %d line item(s) from cancelled run %s.", removed, run_id)
+        return removed
 
     def finish_run(self, run_id: str, stats: dict[str, int]) -> None:
         with self.engine.begin() as conn:
