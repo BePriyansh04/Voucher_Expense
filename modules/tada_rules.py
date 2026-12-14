@@ -316,7 +316,16 @@ def city_category_of(place: str | None, rules: TADARules) -> str | None:
 # show; a trip to another city does.
 
 SYSTEM_RAISED_CATEGORIES = {"dpms", "o&m", "om", "o & m", "o and m"}
-HOME_CITY = "jaipur"
+
+# Words that name a part of a place rather than the place itself. "Jaipur HO"
+# and "Jaipur Local" are both Jaipur, and employees type whichever they please.
+PLACE_NOISE = {"local", "ho", "h", "o", "office", "city", "site", "plant", "depot",
+               "ro", "head", "branch", "dist", "district", "town", "area", "project"}
+
+# Someone writing a whole route into one box - "Weir to Bayana" - has named two
+# places, not one. Real vouchers do this, and reading it as a single city would
+# waive the ticket for a journey that plainly left town.
+_ROUTE_MARKER = re.compile(r"\b(to|se|se\s+)\b|->|-->|→|\bvia\b", re.I)
 
 
 def normalize_category(raw: str | None) -> str:
@@ -330,19 +339,34 @@ def is_system_raised(category: str | None) -> bool:
     return normalize_category(category) in {"dpms", "o&m"}
 
 
-def is_home_city(place: str | None) -> bool:
-    """True when a place is the home city (Jaipur), including "Jaipur HO" and
-    "jaipur-sitapura". Blank is not treated as home: an unknown place must not
-    quietly waive a document."""
-    text = (place or "").strip().lower()
-    if not text:
-        return False
-    return bool(re.search(rf"\b{HOME_CITY}\b", text))
+def place_tokens(place: str | None) -> list[str]:
+    """"Jaipur H.O." -> ["jaipur"]. Noise words and punctuation go; order stays."""
+    text = re.sub(r"[^a-z0-9]+", " ", (place or "").strip().lower())
+    return [t for t in text.split() if t and t not in PLACE_NOISE]
+
+
+def names_a_route(place: str | None) -> bool:
+    """True when one box holds a journey rather than a place."""
+    return bool(_ROUTE_MARKER.search(place or ""))
 
 
 def is_local_journey(from_place: str | None, to_place: str | None) -> bool:
-    """Both ends inside the home city. One blank end makes it unknown, not local."""
-    return is_home_city(from_place) and is_home_city(to_place)
+    """Both ends in the same city.
+
+    Matching is on the leading place word, so "Jaipur HO" to "Jaipur Sitapura"
+    is local - Sitapura is part of Jaipur, and a locality name should not force
+    a ticket that does not exist.
+
+    Two things are deliberately not local: a blank end, because an unknown
+    place must not quietly waive a document, and a box that names a route, as
+    real vouchers write "Weir to Bayana" into the destination.
+    """
+    if names_a_route(from_place) or names_a_route(to_place):
+        return False
+    a, b = place_tokens(from_place), place_tokens(to_place)
+    if not a or not b:
+        return False
+    return a[0] == b[0]
 
 
 def supporting_waiver(category: str | None, from_place: str | None,
@@ -360,8 +384,9 @@ def supporting_waiver(category: str | None, from_place: str | None,
             "at the TA/DA rate, so no supporting document is expected."
         )
     if cat == "manual" and is_local_journey(from_place, to_place):
+        city = (place_tokens(from_place) or [""])[0].title()
         return True, (
-            f"Voucher Category Manual, travel within {HOME_CITY.title()} "
+            f"Voucher Category Manual, travel within {city} "
             f"({from_place} to {to_place}): a local run has no ticket to attach."
         )
     return False, ""

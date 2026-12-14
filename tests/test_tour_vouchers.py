@@ -635,7 +635,7 @@ def test_a_manual_voucher_outside_jaipur_still_needs_its_ticket(rules) -> None:
     assert decide_voucher_line(report).final_decision == "DISAPPROVE"
 
 
-def test_a_manual_voucher_inside_jaipur_does_not(rules) -> None:
+def test_a_manual_voucher_inside_the_same_city_does_not(rules) -> None:
     """A local run has no ticket to show."""
     line, lines = _categorised(rules, "Manual", frm="Jaipur HO", to="Jaipur Sitapura")
     report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
@@ -669,3 +669,30 @@ def test_a_waived_voucher_is_still_checked_against_the_per_km_rate(rules) -> Non
     lines = normalize_tour_record(record, rules.tada)
     line = next(l for l in lines if l.expense_subgroup.startswith("Personal Vehicle"))
     assert _tada(line, rules).status == "FAIL"      # 100 km x Rs 3.35 is Rs 335, not Rs 5,000
+
+
+@pytest.mark.parametrize("frm,to", [
+    ("Jaipur", "Jaipur local"),        # how it is actually typed in iERP
+    ("Jaipur HO", "Jaipur Sitapura"),  # a locality is still the same city
+    ("Deesa", "Deesa"),                # employees are posted well outside Jaipur
+    ("Jodhpur Ro", "Jodhpur kailana"),
+])
+def test_same_city_travel_anywhere_is_local(rules, frm, to) -> None:
+    """Not only Jaipur: a run inside Deesa or Jodhpur has no ticket either."""
+    line, lines = _categorised(rules, "Manual", frm=frm, to=to)
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "PASS"
+
+
+@pytest.mark.parametrize("frm,to", [
+    ("Weir", "Weir to bayana"),        # a real row: a route typed into one box
+    ("Jaipur", "Jaipur to Kotputli"),
+    ("Jaipur", "Jaipur se Delhi"),
+    ("Jaipur", "Udaipur"),
+])
+def test_a_route_written_into_one_box_is_not_local(rules, frm, to) -> None:
+    """"Weir to Bayana" names two places. Reading it as one city would waive the
+    ticket for a journey that plainly left town."""
+    line, lines = _categorised(rules, "Manual", frm=frm, to=to)
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "FAIL"
