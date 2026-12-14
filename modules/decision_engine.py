@@ -38,9 +38,12 @@ def decide_voucher_line(report: ValidationReport) -> DecisionOutcome:
     failed_categories: list[str] = []
     suspect_categories: list[str] = []
 
+    all_notes: list[str] = []
+
     for name, check in checks.items():
         all_issues.extend(check.issues)
         all_uncertainties.extend(check.uncertainties)
+        all_notes.extend(getattr(check, "notes", []))
         if check.status == "FAIL":
             failed_categories.append(name)
         elif check.status == "SUSPECT":
@@ -68,10 +71,14 @@ def decide_voucher_line(report: ValidationReport) -> DecisionOutcome:
             required_action="Manual Finance review required to verify document legibility, details, or potential duplicate.",
         )
 
+    # An approval that waived a requirement must say so. "Documents are clear"
+    # would be misleading on a voucher where no document was ever asked for.
+    passed = ("All applicable Desire Energy policy checks passed and supporting "
+              "documents are clear.")
     return DecisionOutcome(
         final_decision="APPROVE",
         overall_validation_status="PASSED",
-        decision_reason="All applicable Desire Energy policy checks passed and supporting documents are clear.",
+        decision_reason="; ".join(all_notes) if all_notes else passed,
         detected_issues=[],
         uncertainties=[],
         required_action="Ready for Finance approval in Desire iERP (recommendation-only mode).",

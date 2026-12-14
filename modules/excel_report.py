@@ -99,6 +99,7 @@ TOUR_REPORT_COLUMNS: list[str] = [
     "Voucher Date",
     "Visit Date",
     "Tour Type",
+    "Voucher Category",
     "City Type",
     "From City / Place",
     "To City / Place",
@@ -296,6 +297,7 @@ def _tour_details(raw: str | None) -> str:
         return ""
     parts = [
         f"{t.get('tour_voucher_type', '')}".strip(),
+        f"Category: {t['voucher_category']}" if t.get("voucher_category") else "",
         f"Designation: {t['designation']}" if t.get("designation") else "",
         f"Tour {t.get('from_date', '')} to {t.get('to_date', '')}" + (f" ({t['tour_hours']:g} h)" if t.get("tour_hours") is not None else ""),
         f"Row {t['row']} {t.get('visit_date', '')}: {t.get('from_place', '')} -> {t.get('to_place', '')}" if t.get("row") else "",
@@ -427,6 +429,10 @@ def build_report_rows_from_db(
                 "Voucher Date": rd.get("voucher_date", ""),
                 "Visit Date": tour_ctx.get("visit_date", "") or rd.get("line_date", ""),
                 "Tour Type": tour_ctx.get("tour_voucher_type", ""),
+                # Manual / DPMS / O&M, straight from iERP's list grid. It is the
+                # first thing a reviewer needs: it says whether this claim was
+                # ever supposed to carry a supporting document.
+                "Voucher Category": tour_ctx.get("voucher_category", ""),
                 "City Type": tour_ctx.get("city_type", ""),
                 "From City / Place": tour_ctx.get("from_place", ""),
                 "To City / Place": tour_ctx.get("to_place", ""),

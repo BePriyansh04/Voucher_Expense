@@ -586,3 +586,86 @@ def test_cash_and_tour_excel_reports_are_generated_separately(tmp_path: Path, mo
     tour_vids = [row[0] for row in tour_all["Tour_Expense_Verification"].iter_rows(min_row=2, values_only=True)]
     assert cash_vids == ["GPV/101"]
     assert tour_vids == ["CPV/9001/26-27"]
+
+
+# -------------------------------------- Voucher Category (Manual / DPMS / O&M)
+
+
+def _categorised(rules, category: str, frm: str = "Jaipur", to: str = "Udaipur"):
+    """One public-fare tour line carrying a Voucher Category, as the list grid
+    supplies it. The detail page has no such control, so it is set afterwards -
+    which is exactly what fetch_tour_voucher_detail does."""
+    record = parse_tour_detail_html(
+        _detail_html(vtype="Public Vehicle", designation="Executive", rows=[
+            dict(date="04-Dec-2026", city="B", frm=frm, to=to, st="09:00 AM", et="07:00 PM",
+                 halt=False, vehicle="Bus", fare="500", da="0")
+        ]), "aaaa-1111", source_url=URL)
+    record.voucher_category = category
+    lines = normalize_tour_record(record, rules.tada)
+    return next(l for l in lines if l.expense_subgroup == "Public Transport Fare"), lines
+
+
+def test_list_grid_carries_the_voucher_category() -> None:
+    rows = parse_tour_list_html(LIST_HTML, base_url=URL)
+    assert rows[0].voucher_category == "Manual"
+
+
+def test_category_reaches_the_report_context(rules) -> None:
+    line, _ = _categorised(rules, "DPMS")
+    assert line.tour["voucher_category"] == "DPMS"
+
+
+@pytest.mark.parametrize("category", ["DPMS", "O&M", "O & M", "o&m"])
+def test_system_raised_vouchers_need_no_supporting_document(rules, category) -> None:
+    """DPMS and O&M tours are raised from system data and paid on distance, so
+    there is no bill to attach. Demanding one reported every such voucher as
+    missing a document that was never meant to exist."""
+    line, lines = _categorised(rules, category)
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    decision = decide_voucher_line(report)
+    assert report.supporting_doc_verification.status == "PASS"
+    assert decision.final_decision == "APPROVE"
+    assert "no supporting document is expected" in decision.decision_reason
+
+
+def test_a_manual_voucher_outside_jaipur_still_needs_its_ticket(rules) -> None:
+    line, lines = _categorised(rules, "Manual", frm="Jaipur", to="Udaipur")
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "FAIL"
+    assert decide_voucher_line(report).final_decision == "DISAPPROVE"
+
+
+def test_a_manual_voucher_inside_jaipur_does_not(rules) -> None:
+    """A local run has no ticket to show."""
+    line, lines = _categorised(rules, "Manual", frm="Jaipur HO", to="Jaipur Sitapura")
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "PASS"
+    assert decide_voucher_line(report).final_decision == "APPROVE"
+
+
+def test_an_unknown_place_is_not_treated_as_local(rules) -> None:
+    """Silence is not permission: a blank origin must not waive the ticket."""
+    line, lines = _categorised(rules, "Manual", frm="", to="Jaipur")
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "FAIL"
+
+
+def test_a_blank_category_keeps_the_old_strict_behaviour(rules) -> None:
+    """Vouchers fetched before this column was read must not start passing."""
+    line, lines = _categorised(rules, "")
+    report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
+    assert report.supporting_doc_verification.status == "FAIL"
+
+
+def test_a_waived_voucher_is_still_checked_against_the_per_km_rate(rules) -> None:
+    """Only the paperwork is waived. An O&M claim far above the policy distance
+    rate must still be caught - that check is the whole point of the category."""
+    record = parse_tour_detail_html(
+        _detail_html(vtype="Personal Vehicle", designation="Executive", rows=[
+            dict(date="04-Dec-2026", city="B", frm="Jaipur", to="Udaipur", st="09:00 AM", et="07:00 PM",
+                 halt=False, vehicle="personal bike", km="100", fare="5000", da="0")
+        ]), "aaaa-1111", source_url=URL)
+    record.voucher_category = "O&M"
+    lines = normalize_tour_record(record, rules.tada)
+    line = next(l for l in lines if l.expense_subgroup.startswith("Personal Vehicle"))
+    assert _tada(line, rules).status == "FAIL"      # 100 km x Rs 3.35 is Rs 335, not Rs 5,000

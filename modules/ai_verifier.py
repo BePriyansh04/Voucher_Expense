@@ -75,6 +75,19 @@ def build_voucher_context(lines: list[Any], rules: Any) -> str:
             f"{tour.get('designation') or 'employee'}; tour {tour.get('from_date')} to {tour.get('to_date')}. "
             "Under the TA/DA policy, payment proof is mandatory for every bill; a personal vehicle claim "
             "needs prior written HOD approval; DA needs no bill. "
+        )
+        from modules.tada_rules import supporting_waiver
+
+        waived, why = supporting_waiver(tour.get("voucher_category"),
+                                        tour.get("from_place"), tour.get("to_place"))
+        if waived:
+            # Without this the model hunts for a bill that does not exist and
+            # reports its absence, which then reads as a finding.
+            out.append(
+                f"{why} Do NOT report a missing bill, ticket or payment proof for this line: "
+                "none is required. Judge only what is actually attached."
+            )
+        out.append(
             "Note: A single tour expense line (e.g. Food Expenses, Lodging, Travel) can have MULTIPLE "
             "supporting bills/receipts from DIFFERENT restaurants or vendors whose amounts add up to the claimed "
             "line amount, plus separate payment proofs. Treat each valid bill/receipt/payment proof as Relevant "

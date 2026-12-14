@@ -50,6 +50,10 @@ class VoucherSummary:
     inserted_on: str = ""
     status: str = ""
     status_date: str = ""
+    # Tour grid only: Manual / DPMS / O&M. It decides whether the claim needs
+    # supporting documents at all, and it exists only on the list row - the
+    # detail page has no control for it.
+    voucher_category: str = ""
 
 
 @dataclass

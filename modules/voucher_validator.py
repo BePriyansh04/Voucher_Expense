@@ -26,6 +26,9 @@ class CategoryCheck:
     status: str  # PASS, FAIL, SUSPECT, or N/A (check does not apply to this voucher kind)
     issues: list[str] = field(default_factory=list)
     uncertainties: list[str] = field(default_factory=list)
+    # Things worth telling a reviewer that are not a problem with the voucher -
+    # chiefly why a requirement was lifted. Never affects the status.
+    notes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -517,11 +520,30 @@ def validate_voucher_line(
     bill_required = req.bill_required if req is not None else True
     pay_required = req.payment_proof_required if req is not None else (line.amount_including_tax > rules.max_cash_payment)
 
+    # iERP's Voucher Category decides whether a tour claim is supposed to carry
+    # documents at all. DPMS and O&M vouchers are raised from system data and
+    # paid on distance, and a Manual voucher for travel inside Jaipur has no
+    # ticket to show. Demanding one would report a missing document that was
+    # never meant to exist, so the requirement is lifted - and the reason is
+    # recorded, so the report shows why nothing was asked for. The amount is
+    # still checked against the per-km rate; only the paperwork is waived.
+    doc_waiver = ""
+    if line.voucher_kind == "Tour Expense":
+        from modules.tada_rules import supporting_waiver
+
+        waived, doc_waiver = supporting_waiver(
+            line.tour.get("voucher_category"),
+            line.tour.get("from_place"),
+            line.tour.get("to_place"),
+        )
+        if waived:
+            mandatory = bill_required = pay_required = False
+
     if not evidence.attachments:
         if mandatory:
             req_desc = req.required_document_type if req else "supporting invoice/receipt"
             doc_issues.append(f"Missing mandatory supporting document(s): {req_desc}.")
-        elif req is None or req.required_document_type:
+        elif not doc_waiver and (req is None or req.required_document_type):
             doc_uncertainties.append("No supporting document attached (optional under configured policy).")
     elif scoped_mode and not scoped_atts:
         if mandatory and (bill_required or pay_required):
@@ -674,11 +696,21 @@ def validate_voucher_line(
                     f"not identified among {where}."
                 )
 
-    doc_check = CategoryCheck(
-        status="FAIL" if doc_issues else ("SUSPECT" if doc_uncertainties else "PASS"),
-        issues=doc_issues,
-        uncertainties=doc_uncertainties,
-    )
+    if doc_waiver:
+        # Nothing was required, so nothing can be missing. Whatever the document
+        # scan had to say is kept as a note rather than thrown away: a reviewer
+        # can still see it, but it cannot fail a voucher for lacking paperwork
+        # the policy never asked for.
+        doc_check = CategoryCheck(
+            status="PASS", issues=[], uncertainties=[],
+            notes=[doc_waiver, *doc_issues, *doc_uncertainties],
+        )
+    else:
+        doc_check = CategoryCheck(
+            status="FAIL" if doc_issues else ("SUSPECT" if doc_uncertainties else "PASS"),
+            issues=doc_issues,
+            uncertainties=doc_uncertainties,
+        )
 
     # H. Duplicate Verification
     dup_res = check_duplicates(

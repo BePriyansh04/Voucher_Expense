@@ -92,6 +92,7 @@ def normalize_tour_record(record: TourVoucherRecord, tada: TADARules) -> list[No
 
     voucher_ctx: dict[str, Any] = {
         "tour_voucher_type": record.tour_voucher_type,
+        "voucher_category": record.voucher_category,
         "designation": record.designation,
         "grade": record.grade,
         "from_date": record.from_date,

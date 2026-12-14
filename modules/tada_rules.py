@@ -303,6 +303,70 @@ def city_category_of(place: str | None, rules: TADARules) -> str | None:
     return found
 
 
+# --------------------------------------------------------------------------
+# Voucher Category (iERP list column: Manual / DPMS / O&M)
+# --------------------------------------------------------------------------
+# What it changes: DPMS and O&M tours are raised by a system that already knows
+# the route, so the claim is paid on distance at the policy rate and there is
+# nothing for the employee to attach. Asking for a bill there would flag every
+# such voucher as missing a document that is not supposed to exist.
+#
+# Manual tours are entered by hand and do need backing - but only when the
+# travel actually left the home city. A run inside Jaipur has no ticket to
+# show; a trip to another city does.
+
+SYSTEM_RAISED_CATEGORIES = {"dpms", "o&m", "om", "o & m", "o and m"}
+HOME_CITY = "jaipur"
+
+
+def normalize_category(raw: str | None) -> str:
+    """"O & M", "O&M", "o and m" -> "o&m". Blank stays blank."""
+    text = re.sub(r"\s+", "", (raw or "").strip().lower())
+    return "o&m" if text in {"o&m", "om", "oandm"} else text
+
+
+def is_system_raised(category: str | None) -> bool:
+    """DPMS and O&M vouchers are raised from system data, not typed by hand."""
+    return normalize_category(category) in {"dpms", "o&m"}
+
+
+def is_home_city(place: str | None) -> bool:
+    """True when a place is the home city (Jaipur), including "Jaipur HO" and
+    "jaipur-sitapura". Blank is not treated as home: an unknown place must not
+    quietly waive a document."""
+    text = (place or "").strip().lower()
+    if not text:
+        return False
+    return bool(re.search(rf"\b{HOME_CITY}\b", text))
+
+
+def is_local_journey(from_place: str | None, to_place: str | None) -> bool:
+    """Both ends inside the home city. One blank end makes it unknown, not local."""
+    return is_home_city(from_place) and is_home_city(to_place)
+
+
+def supporting_waiver(category: str | None, from_place: str | None,
+                      to_place: str | None) -> tuple[bool, str]:
+    """Should this tour line be excused from supporting documents?
+
+    Returns (waived, reason). The reason is written into the report so a
+    reviewer can see why nothing was demanded, rather than finding a silent gap.
+    """
+    cat = normalize_category(category)
+    if cat in {"dpms", "o&m"}:
+        label = "DPMS" if cat == "dpms" else "O&M"
+        return True, (
+            f"Voucher Category {label}: raised from system data and paid on distance "
+            "at the TA/DA rate, so no supporting document is expected."
+        )
+    if cat == "manual" and is_local_journey(from_place, to_place):
+        return True, (
+            f"Voucher Category Manual, travel within {HOME_CITY.title()} "
+            f"({from_place} to {to_place}): a local run has no ticket to attach."
+        )
+    return False, ""
+
+
 def register_tour_rules(rules: Any, tada: TADARules) -> None:
     """Teach the cash-voucher rule set about tour components (checks C, D, G) and
     attach the TA/DA limits (check I). Payment proof is mandatory in all tour

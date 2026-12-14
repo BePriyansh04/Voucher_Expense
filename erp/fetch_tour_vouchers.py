@@ -92,6 +92,7 @@ class TourVoucherRecord(VoucherRecord):
     view_upload_files_url, workflow_history)."""
 
     tour_voucher_type: str = ""     # Personal Vehicle / Public Vehicle / Company Vehicle
+    voucher_category: str = ""      # Manual / DPMS / O&M - from the list row, not the detail page
     designation: str = ""
     grade: str = ""
     from_date: str = ""
@@ -139,7 +140,8 @@ def parse_tour_list_html(html: str, base_url: str) -> list[VoucherSummary]:
         return next((i for i, h in enumerate(headers) if h == name), -1)
 
     idx = {k: col(k) for k in ("emp name", "no", "submission date", "from date", "dept name", "designation",
-                               "created on", "status", "status date", "voucher type", "total amount")}
+                               "created on", "status", "status date", "voucher type", "total amount",
+                               "voucher category")}
     out: list[VoucherSummary] = []
     seen: set[str] = set()
     for tr in table.find_all("tr")[1:]:
@@ -169,6 +171,7 @@ def parse_tour_list_html(html: str, base_url: str) -> list[VoucherSummary]:
                 inserted_on=cell("created on"),
                 status=cell("status"),
                 status_date=cell("status date"),
+                voucher_category=cell("voucher category"),
             )
         )
     return out
@@ -399,6 +402,9 @@ def fetch_tour_voucher_detail(page: Any, cfg: AppConfig, summary: VoucherSummary
     record.voucher_no = record.voucher_no or summary.voucher_no
     record.created_on = summary.inserted_on
     record.status = summary.status
+    # The detail page has no Voucher Category control, so it can only come from
+    # the list row this voucher was found on.
+    record.voucher_category = summary.voucher_category
     if not record.voucher_date:
         record.voucher_date = summary.inserted_on or summary.voucher_date
     logger.info("Parsed tour voucher %s: %d line(s)", record.voucher_no, len(record.tour_lines))
@@ -424,6 +430,7 @@ def fetch_tour_detail_isolated(page: Any, cfg: AppConfig, summary: VoucherSummar
                 project_name=summary.dept_name,
                 total_amount=_parse_amount(summary.amount),
                 tour_voucher_type=summary.expense_group,
+                voucher_category=summary.voucher_category,
                 created_on=summary.inserted_on,
                 status=summary.status,
             ),
