@@ -852,3 +852,104 @@ def test_discarding_a_run_removes_only_its_own_lines(tmp_path) -> None:
     assert db.needs_processing("V2", 1, "h", [], "v1")[0] is True, "a discarded line is checked again"
     assert db.needs_processing("V1", 1, "h", [], "v1")[0] is False, "another run's work is untouched"
     assert db.discard_run("cancel-me") == 0, "discarding twice is harmless"
+
+
+# ------------------------------------------------ Stop kills the browser now
+
+
+def test_only_browser_processes_of_this_process_are_killed(monkeypatch) -> None:
+    """Stop must not reach anything but the run's own browser. A stray match on
+    some other program the machine is running would be a serious bug."""
+    import psutil
+
+    from modules import run_killer
+
+    order: list[int] = []
+
+    class FakeProc:
+        def __init__(self, pid, name):
+            self.pid, self._name = pid, name
+
+        def name(self):
+            return self._name
+
+        def terminate(self):
+            order.append(self.pid)
+
+    kids = [FakeProc(11, "node.exe"), FakeProc(12, "chrome.exe"),
+            FakeProc(13, "python.exe"), FakeProc(14, "Code.exe")]
+
+    monkeypatch.setattr(psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: kids))
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, timeout: (procs, []))
+
+    assert run_killer.kill_browser() == 2
+    # Chromium before the driver that owns it: the other way round can leave it
+    # orphaned, still holding the memory the kill was meant to free.
+    assert order == [12, 11], "browsers only, innermost first"
+
+
+def test_a_process_that_exits_while_being_listed_is_skipped(monkeypatch) -> None:
+    """Chromium shuts itself down all the time. Looking at one that has just
+    gone must not take the whole stop down with it."""
+    import psutil
+
+    from modules import run_killer
+
+    class Vanished:
+        pid = 9
+
+        def name(self):
+            raise psutil.NoSuchProcess(9)
+
+    monkeypatch.setattr(psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: [Vanished()]))
+    assert run_killer.browser_processes() == []
+
+
+def test_killing_when_nothing_is_running_is_harmless(monkeypatch) -> None:
+    import psutil
+
+    from modules import run_killer
+
+    monkeypatch.setattr(psutil, "Process", lambda: SimpleNamespace(children=lambda recursive: []))
+    assert run_killer.kill_browser() == 0
+
+
+def test_a_killed_browser_is_reported_as_cancelled_not_failed(monkeypatch, tmp_path) -> None:
+    """Stop kills the browser, so Playwright raises. That exception is the run
+    ending as asked - reporting it as a failure would send the user hunting for
+    an iERP problem that does not exist."""
+    import main
+
+    class Killed(Exception):
+        pass
+
+    def explode(*_a, **_k):
+        raise Killed("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(main, "erp_browser_session", explode)
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+
+    result = main.run_verification(
+        from_date="01-Dec-2026", till_date="01-Dec-2026",
+        progress=lambda _m: None, cancelled=lambda: True,
+    )
+    assert result["cancelled"] is True
+    assert result["ok"] is True
+    assert result["report_path"] == "", "a cancelled run must not leave a report"
+    assert "Stopped at your request" in result["notice"]
+
+
+def test_the_same_crash_without_a_stop_is_still_a_failure(monkeypatch, tmp_path) -> None:
+    """The cancelled flag is what tells the two apart, so a genuine browser
+    crash must still surface."""
+    import main
+
+    def explode(*_a, **_k):
+        raise RuntimeError("Target page, context or browser has been closed")
+
+    monkeypatch.setattr(main, "erp_browser_session", explode)
+    monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+
+    with pytest.raises(RuntimeError):
+        main.run_verification(from_date="01-Dec-2026", till_date="01-Dec-2026",
+                              progress=lambda _m: None, cancelled=lambda: False)

@@ -148,7 +148,7 @@ npm run dev
 
 Open <http://127.0.0.1:5173>, pick **From date** and **Till date**, press **Run verification**.
 
-**Stop** appears while a run is queued or going. A queued run is dropped and never starts. A run already going finishes the voucher it is on - a browser step cannot be cut off halfway - then stops and discards the lines it had checked, so pressing **Run verification** again starts from the first voucher rather than resuming.
+**Stop** appears while a run is queued or going. A queued run is dropped and never starts. A run already going has its browser killed on the spot, so it ends within a second or two even in the middle of a slow page load, and discards the lines it had checked - pressing **Run verification** again starts from the first voucher rather than resuming.
 The progress log shows each voucher as it is downloaded and checked; when it finishes, press
 **Download Excel report**.
 

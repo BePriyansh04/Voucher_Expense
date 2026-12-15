@@ -338,6 +338,20 @@ class VoucherChecker:
     def pending(self) -> int:
         return sum(1 for _label, fut in self._futures if not fut.done())
 
+    def abandon(self) -> None:
+        """Drop whatever has not started and shut down. For a cancelled run.
+
+        Checks that have already begun are waited for - a thread cannot be
+        taken off the CPU mid-write - but nothing new is started. Their rows
+        are discarded afterwards anyway; letting them finish first is what
+        makes sure the discard catches them.
+        """
+        for _label, fut in self._futures:
+            fut.cancel()
+        self._futures.clear()
+        for pool in (self._prep_pool, self._gemini_pool, self._pool):
+            pool.shutdown(wait=True, cancel_futures=True)
+
     def finish(self) -> None:
         """Wait for every queued voucher, then shut the worker down. Safe to call twice."""
         left = self.pending()
@@ -694,20 +708,6 @@ def run_verification(
             # Browser is closed here; only checking can still be in progress.
             checker.finish()
 
-            if was_cancelled:
-                # The user did not want this work, so it is not kept. Leaving
-                # the partial results would make the next run skip every
-                # voucher this one had already reached, which is the opposite
-                # of starting again. The run has to be let finish first, or the
-                # checks still in flight would write their rows after the
-                # delete and survive it.
-                discarded = db.discard_run(run_id)
-                stopped_note = (
-                    f"Stopped at your request after {done} of {total} voucher(s). "
-                    f"{discarded} checked line(s) from this run were discarded, so running "
-                    "again starts from the first voucher."
-                )
-                emit(stopped_note)
         except ERPError as exc:
             logger.error("ERP execution halted: %s", exc)
             error_message = str(exc)
@@ -726,13 +726,34 @@ def run_verification(
                 "error": error_message,
             }
         except Exception:
-            # Unexpected browser failure: save what was already downloaded, then fail.
-            checker.finish()
-            raise
+            if cancelled is not None and cancelled():
+                # Not a failure: Stop killed the browser out from under this
+                # call on purpose, so whatever Playwright raised is the sound
+                # of the run being ended, not of iERP going wrong.
+                was_cancelled = True
+                emit("Stopped: the browser was closed at your request.")
+                checker.abandon()
+            else:
+                # Unexpected browser failure: save what was already downloaded,
+                # then fail.
+                checker.finish()
+                raise
 
     db.finish_run(run_id, stats)
 
     if was_cancelled:
+        # The user did not want this work, so it is not kept. Leaving the
+        # partial results would make the next run skip every voucher this one
+        # had already reached, which is the opposite of starting again. The
+        # checker is stopped before this point either way, so nothing can write
+        # a row after the delete and survive it.
+        discarded = db.discard_run(run_id)
+        reached = f"after {done} of {total} voucher(s)" if total else "before any voucher was checked"
+        stopped_note = (
+            f"Stopped at your request {reached}. {discarded} checked line(s) from this run "
+            "were discarded, so running again starts from the first voucher."
+        )
+        emit(stopped_note)
         # No report: it would describe work that has just been discarded.
         return {
             "run_id": run_id,

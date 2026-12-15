@@ -47,3 +47,7 @@ xlrd==2.0.2
 # Testing (kept here so a deployed box can run the suite against itself)
 pytest==9.2.0
 httpx==0.29.0
+
+# Stop kills the run's browser outright. Without psutil a run could only be
+# asked to stop between vouchers, which a two-minute page load makes useless.
+psutil==7.2.2

@@ -31,6 +31,7 @@ from api.auth import create_access_token, get_current_user
 from api.users import authenticate
 from config import BASE_DIR, AppConfig, load_config
 from modules import employee_directory
+from modules.run_killer import kill_browser
 from main import (
     ALL_REPORT_NAME,
     RUN_REPORT_NAME,
@@ -98,10 +99,25 @@ class RunState:
         self.stopped_by = ""
         self._lock = threading.Lock()
 
-    def request_stop(self, who: str) -> None:
+    def request_stop(self, who: str) -> int:
+        """Stop this run now. Returns how many browser processes were killed.
+
+        The flag alone is not enough. It is only read between vouchers, and a
+        single iERP page load is allowed two minutes, so a run told to stop
+        during one would keep going for that long - which is not what the
+        person who pressed Stop asked for.
+
+        Killing the browser ends the Playwright call in flight immediately. The
+        run then unwinds through its own error handling, sees that it was
+        cancelled, and discards what it had checked. The flag is still set, so
+        a run between vouchers - with no browser call to interrupt - stops too.
+        """
         self.stop_requested.set()
         if not self.stopped_by:
             self.stopped_by = who
+        if self.status != "running":
+            return 0
+        return kill_browser()
 
     def log(self, message: str) -> None:
         with self._lock:
@@ -650,8 +666,11 @@ def create_app() -> FastAPI:
         if state.status in {"completed", "failed", "cancelled"}:
             return {"run_id": run_id, "status": state.status,
                     "detail": f"This run already {state.status}; there is nothing to stop."}
-        state.request_stop(user["name"])
-        state.log(f"Stop requested by {user['name']}.")
+        killed = state.request_stop(user["name"])
+        state.log(
+            f"Stop requested by {user['name']}."
+            + (f" Browser ended ({killed} process(es))." if killed else "")
+        )
         if state.status == "queued":
             # It has not started, so there is nothing to wind down. The worker
             # drops it when its turn comes; say so now rather than leaving the
@@ -659,7 +678,8 @@ def create_app() -> FastAPI:
             return {"run_id": run_id, "status": "cancelled",
                     "detail": "Stopped before it started."}
         return {"run_id": run_id, "status": "stopping",
-                "detail": "Stopping after the voucher now in progress."}
+                "detail": "Browser stopped. Finishing the checks already under way, then discarding them."
+                          if killed else "Stopping now."}
 
     @api.get("/runs")
     def list_runs() -> dict[str, Any]:

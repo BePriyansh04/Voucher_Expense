@@ -658,7 +658,7 @@ function RunScreen({ user, onSignOut }) {
                 title={
                   run?.status === "queued"
                     ? "This run has not started; stopping drops it from the queue"
-                    : "Stops after the voucher now in progress, and discards what this run checked"
+                    : "Closes the browser now and discards what this run checked"
                 }
               >
                 <Square size={16} /> {stopping ? "Stopping..." : "Stop"}
@@ -734,9 +734,9 @@ function RunScreen({ user, onSignOut }) {
               <div className="warn-box">
                 <Square size={16} />
                 <span>
-                  Stopping. The voucher now in progress has to finish first - a browser step
-                  cannot be cut off halfway - and then this run's checked lines are discarded,
-                  so running again starts from the first voucher.
+                  Stopping. The browser has been closed; the checks already under way are
+                  finishing, and then this run's checked lines are discarded, so running
+                  again starts from the first voucher.
                 </span>
               </div>
             )}
