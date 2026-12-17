@@ -39,6 +39,7 @@ from erp.erp_client import (
     capture_dom_inventory,
     find_first_visible_locator,
     read_stable_content,
+    retry_on_network_error,
 )
 from erp.fetch_vouchers import (
     VoucherRecord,
@@ -415,7 +416,10 @@ def fetch_tour_detail_isolated(page: Any, cfg: AppConfig, summary: VoucherSummar
                                inspect_dom: bool = False) -> tuple[TourVoucherRecord, str]:
     """Never raises: on failure returns the list-row data plus the error."""
     try:
-        return fetch_tour_voucher_detail(page, cfg, summary, inspect_dom=inspect_dom), ""
+        return retry_on_network_error(
+            f"Tour voucher {summary.voucher_no or summary.voucher_id}",
+            lambda: fetch_tour_voucher_detail(page, cfg, summary, inspect_dom=inspect_dom),
+        ), ""
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed retrieving tour voucher %s: %s", summary.voucher_no, exc)
         return (

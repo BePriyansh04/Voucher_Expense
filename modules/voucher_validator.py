@@ -16,6 +16,7 @@ from modules.master_rules import (
     SupportingRequirement,
     normalize_label,
     requirement_components,
+    resolve_pair,
 )
 
 
@@ -242,12 +243,11 @@ def _lookup_supporting_requirement(
     rules: ExpenseRules, expense_group: str, expense_subgroup: str
 ) -> SupportingRequirement | None:
     grp_norm = normalize_label(expense_group)
-    sub_norm = normalize_label(expense_subgroup)
-    if (grp_norm, sub_norm) in rules.supporting_requirements:
-        return rules.supporting_requirements[(grp_norm, sub_norm)]
-    for (g, _s), req in rules.supporting_requirements.items():
-        if g == grp_norm:
-            return req
+    # Same resolution as check D, so a head read through a typo gets the right
+    # requirement rather than falling back to its group's first one.
+    resolved = resolve_pair(expense_group, expense_subgroup, rules.supporting_requirements)
+    if resolved is not None:
+        return rules.supporting_requirements[resolved]
     return None
 
 
@@ -343,19 +343,47 @@ def validate_voucher_line(
     # D. Expense Subgroup Verification
     sub_norm = normalize_label(line.expense_subgroup)
     sub_issues: list[str] = []
+    sub_uncertainties: list[str] = []
     if not sub_norm:
         sub_issues.append("Expense Subgroup is missing.")
     elif rules.allowed_mappings:
-        allowed_flag = rules.allowed_mappings.get((grp_norm, sub_norm))
+        # Resolved rather than looked up, because iERP's own dropdown spells
+        # some heads differently from the master ("Transporation").
+        resolved = resolve_pair(line.expense_group, line.expense_subgroup, rules.allowed_mappings)
+        allowed_flag = rules.allowed_mappings.get(resolved) if resolved else None
         if allowed_flag is None:
-            sub_issues.append(
-                f"Expense Subgroup '{line.expense_subgroup}' is not valid under Expense Group '{line.expense_group}'."
-            )
+            labels = {normalize_label(r.expense_group): r.expense_group
+                      for r in rules.supporting_requirements.values()}
+            elsewhere = sorted({labels.get(g, g) for g, sub in rules.allowed_mappings
+                                if sub == sub_norm})
+            if elsewhere:
+                # The head exists, under another group. That is a real
+                # mis-categorisation and the agent can say so.
+                sub_issues.append(
+                    f"Expense Subgroup '{line.expense_subgroup}' is not valid under Expense Group "
+                    f"'{line.expense_group}'; the expense master lists it under "
+                    f"{', '.join(repr(g) for g in elsewhere)}."
+                )
+            else:
+                # Nothing like this head anywhere in the master. The agent
+                # cannot tell a wrong choice from a master that has not caught
+                # up - iERP offered this head and somebody picked it from a
+                # list. Disapproving would assert a rule nobody has written.
+                sub_uncertainties.append(
+                    f"Expense Subgroup '{line.expense_subgroup}' is not listed under Expense Group "
+                    f"'{line.expense_group}' in the expense master, and appears nowhere else in it. "
+                    "The master may be out of date, or the head may be the wrong one; a reviewer "
+                    "has to decide which."
+                )
         elif not allowed_flag:
             sub_issues.append(
                 f"Expense Subgroup '{line.expense_subgroup}' is disallowed under policy."
             )
-    sub_check = CategoryCheck(status="FAIL" if sub_issues else "PASS", issues=sub_issues)
+    sub_check = CategoryCheck(
+        status="FAIL" if sub_issues else ("SUSPECT" if sub_uncertainties else "PASS"),
+        issues=sub_issues,
+        uncertainties=sub_uncertainties,
+    )
 
     # E. Date Verification
     date_issues: list[str] = []
@@ -527,6 +555,18 @@ def validate_voucher_line(
     # never meant to exist, so the requirement is lifted - and the reason is
     # recorded, so the report shows why nothing was asked for. The amount is
     # still checked against the per-km rate; only the paperwork is waived.
+    # A head the master does not list: the requirement is unknown, not "all of
+    # them". Reporting a missing mandatory document would be inventing the
+    # requirement that the voucher is then failed against.
+    head_unlisted = bool(rules.supporting_requirements) and line_req is None
+    if head_unlisted:
+        mandatory = bill_required = pay_required = False
+        doc_uncertainties.append(
+            f"The expense master lists no supporting document rule for "
+            f"{line.expense_group} / {line.expense_subgroup}, so what this claim needs "
+            "could not be checked."
+        )
+
     doc_waiver = ""
     if line.voucher_kind == "Tour Expense":
         from modules.tada_rules import supporting_waiver
@@ -546,6 +586,16 @@ def validate_voucher_line(
             doc_issues.append(f"Missing mandatory supporting document(s): {req_desc}.")
         elif not doc_waiver and (req is None or req.required_document_type):
             doc_uncertainties.append("No supporting document attached (optional under configured policy).")
+        elif not doc_waiver and req is not None and req.document_unspecified():
+            # The expense master lists this head but names no document for it.
+            # Approving on that basis would pass a voucher with no evidence at
+            # all because nobody wrote the requirement down; refusing it would
+            # punish a claim for the same gap. Neither is the agent's call.
+            doc_uncertainties.append(
+                f"The expense master names no supporting document for "
+                f"{line.expense_group} / {line.expense_subgroup}, and nothing is attached. "
+                "A reviewer has to decide what this claim needs."
+            )
     elif scoped_mode and not scoped_atts:
         if mandatory and (bill_required or pay_required):
             req_desc = req.required_document_type if req else "supporting invoice/receipt"

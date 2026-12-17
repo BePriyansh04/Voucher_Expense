@@ -19,6 +19,8 @@ from erp.erp_client import (
     read_stable_content,
 )
 from erp.fetch_vouchers import VoucherRecord
+from modules.archive_reader import extract_documents, is_archive
+from modules.document_reader import SUPPORTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +450,38 @@ def _download_from_uploaded_files_page(
                 )
             dest_path.unlink(missing_ok=True)
             continue
+
+        if is_archive(meta.original_filename):
+            # A zip is not evidence; what is inside it is. Unpacked here so each
+            # bill goes through the run as an ordinary attachment - read, matched
+            # against the expense head, and named in the report. Before this, a
+            # voucher whose bills arrived zipped was reported as having none.
+            members = extract_documents(
+                dest_path,
+                dest_path.parent,
+                keep_suffixes=SUPPORTED_EXTENSIONS,
+                prefix=f"{dest_path.stem}_",
+            )
+            if members:
+                for member_no, member in enumerate(members, start=1):
+                    downloaded.append(DownloadedAttachment(
+                        voucher_id=voucher.voucher_id,
+                        voucher_no=voucher.voucher_no,
+                        attachment_no=f"{meta.attachment_no}.{member_no}",
+                        original_filename=f"{meta.original_filename} > {member.name}",
+                        saved_filename=member.path.name,
+                        local_path=str(member.path),
+                        file_extension=member.path.suffix.lstrip("."),
+                        file_size_bytes=member.size_bytes,
+                        sha256_hash=compute_sha256(member.path),
+                        uploaded_on=meta.uploaded_on,
+                        uploaded_by=meta.uploaded_by,
+                    ))
+                logger.info("Attachment #%s (%s) is an archive holding %d document(s).",
+                            meta.attachment_no, meta.original_filename, len(members))
+                continue
+            logger.warning("Attachment #%s (%s) is an archive with nothing readable inside; "
+                           "keeping it as it is.", meta.attachment_no, meta.original_filename)
 
         record = DownloadedAttachment(
             voucher_id=voucher.voucher_id,

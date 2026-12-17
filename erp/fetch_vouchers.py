@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 
 from config import AppConfig
 from erp.erp_client import (
+    retry_on_network_error,
     click_and_navigate,
     describe_page,
     click_postback,
@@ -822,12 +823,15 @@ def fetch_voucher_detail_isolated(
     The browser is left ON the detail page, so attachments can be fetched next
     without loading it a second time."""
     try:
-        detail = fetch_single_voucher_detail(
-            page,
-            cfg,
-            summary.voucher_id,
-            inspect_dom=inspect_dom,
-            voucher_url=summary.voucher_url,
+        detail = retry_on_network_error(
+            f"Voucher {summary.voucher_no or summary.voucher_id}",
+            lambda: fetch_single_voucher_detail(
+                page,
+                cfg,
+                summary.voucher_id,
+                inspect_dom=inspect_dom,
+                voucher_url=summary.voucher_url,
+            ),
         )
         if not detail.voucher_no and summary.voucher_no:
             detail.voucher_no = summary.voucher_no

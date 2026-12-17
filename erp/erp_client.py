@@ -309,3 +309,73 @@ def erp_browser_session(cfg: AppConfig) -> Iterator[tuple[Any, Any]]:
         finally:
             context.close()
             browser.close()
+
+
+# --------------------------------------------------------------------------
+# Transient network failures
+# --------------------------------------------------------------------------
+# A voucher that could not be opened is reported as SUSPECT, which is right
+# when iERP says something unexpected - and wrong when the network simply
+# blinked. "ERR_NAME_NOT_RESOLVED" means DNS did not answer for a moment; the
+# voucher is fine and nobody needs to look at it by hand. These are retried
+# instead.
+
+_TRANSIENT_MARKERS = (
+    "err_name_not_resolved",
+    "err_internet_disconnected",
+    "err_connection_reset",
+    "err_connection_closed",
+    "err_connection_refused",
+    "err_connection_timed_out",
+    "err_network_changed",
+    "err_address_unreachable",
+    "err_proxy_connection_failed",
+    "err_empty_response",
+    "err_socket_not_connected",
+    "err_timed_out",
+    "err_tunnel_connection_failed",
+    "ns_error_net",
+)
+
+# Deliberately not retried: the browser being gone means the run was stopped or
+# has already failed, and trying again would only wait on a browser that is
+# never coming back.
+_FATAL_MARKERS = (
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "connection closed while reading from the driver",
+    "execution context was destroyed",
+)
+
+TRANSIENT_RETRY_WAITS = (3.0, 8.0, 20.0)
+
+
+def is_transient_network_error(exc: BaseException) -> bool:
+    """True when the failure is the network, not the voucher."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    if any(marker in text for marker in _FATAL_MARKERS):
+        return False
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def retry_on_network_error(what: str, call: Any, on_retry: Any = None) -> Any:
+    """Run `call`, trying again when the network - not iERP - is at fault.
+
+    Anything else is raised at once: a voucher iERP genuinely cannot show is a
+    real finding, and retrying it three times would only make the run slower.
+    """
+    last: BaseException | None = None
+    for attempt, wait in enumerate((*TRANSIENT_RETRY_WAITS, None), start=1):
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001
+            if wait is None or not is_transient_network_error(exc):
+                raise
+            last = exc
+            message = (f"{what}: network problem on attempt {attempt} "
+                       f"({type(exc).__name__}); trying again in {wait:.0f}s.")
+            logger.warning("%s %s", message, exc)
+            if on_retry is not None:
+                on_retry(message)
+            time.sleep(wait)
+    raise last  # unreachable; the loop either returns or raises

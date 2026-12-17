@@ -91,14 +91,12 @@ def test_missing_optional_supporting_document_applies_policy(tmp_path: Path) -> 
     create_master_rules_workbook(master_path, overwrite=True)
     rules = load_expense_rules(master_path)
 
-    # Mark a subgroup optional in memory to test policy branching
-    for req in rules.supporting_requirements.values():
-        if "refreshment" in req.expense_subgroup.lower():
-            req.mandatory = False
-
+    # Godown Rent is a real case, not a contrived one: the expense master lists
+    # the head but names no supporting document for it, so nothing can be
+    # called missing and the call belongs to a person.
     line = _sample_line(
-        expense_group="Food & Facility Expense",
-        expense_subgroup="Refreshment Expense",
+        expense_group="Rent",
+        expense_subgroup="Godown Rent",
         amount_including_tax=300.0,
         amt_before_gst=300.0,
         voucher_total_amount=300.0,

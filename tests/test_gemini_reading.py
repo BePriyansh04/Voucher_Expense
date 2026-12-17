@@ -353,7 +353,7 @@ def test_requirement_components_split_and_conditional_approval() -> None:
 
 def test_voucher_context_lists_annexure_requirements(tmp_path: Path) -> None:
     rules = _rules(tmp_path)
-    line = _sample_line(expense_group="Operation & Maintenance", expense_subgroup="Plant & Machinery Repair Expense")
+    line = _sample_line(expense_group="Operation & Maintenance", expense_subgroup="Site Maintenance Repair Expense")
     ctx = build_voucher_context([line], rules)
     assert "GPV/100/26-27" in ctx
     assert '"GPS Photo"' in ctx
@@ -375,13 +375,13 @@ def _ai_att(name: str, **g) -> AnalyzedAttachment:
 def _om_line():
     return _sample_line(
         expense_group="Operation & Maintenance",
-        expense_subgroup="Plant & Machinery Repair Expense",
+        expense_subgroup="Site Maintenance Repair Expense",
         amount_including_tax=1500.0, amt_before_gst=1500.0, voucher_total_amount=1500.0,
     )
 
 
 def _om_evidence(gps: bool, **extra) -> VoucherEvidenceBundle:
-    comps = ["Invoice / Payment Proof", "Cash Voucher"] + (["GPS Photo"] if gps else [])
+    comps = ["Invoice / Payment Proof (or both)", "Cash Voucher"] + (["GPS Photo"] if gps else [])
     bill = _ai_att(
         "bill.pdf", document_type="Cash Memo", merchant_name="Sharma Motors", invoice_number="77",
         document_date="2026-11-26", extracted_amount=1500.0, has_seal_or_signature=True,

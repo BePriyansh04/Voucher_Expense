@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from config import AppConfig, load_config, setup_logging
 from database.database import VoucherDatabase, compute_dict_hash
-from erp.erp_client import ERPError, erp_browser_session
+from erp.erp_client import ERPError, erp_browser_session, retry_on_network_error
 from erp.fetch_attachments import DownloadedAttachment, download_voucher_attachments
 from erp.fetch_tour_vouchers import fetch_tour_detail_isolated, filter_tour_vouchers, parse_tour_list_html
 from erp.fetch_vouchers import VoucherRecord, fetch_voucher_detail_isolated, fetch_vouchers_bulk
@@ -474,7 +474,11 @@ def _download_batch(
         else:
             try:
                 emit(f"Download [{idx}/{total}] {label}: fetching supporting documents...")
-                downloaded_atts = download_voucher_attachments(page, cfg, voucher)
+                downloaded_atts = retry_on_network_error(
+                    f"Attachments for {label}",
+                    lambda: download_voucher_attachments(page, cfg, voucher),
+                    on_retry=emit,
+                )
                 stats["attachments_downloaded"] += len(downloaded_atts)
                 emit(
                     f"Download [{idx}/{total}] {label}: {len(downloaded_atts)} supporting "
