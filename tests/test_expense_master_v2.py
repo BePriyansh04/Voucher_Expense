@@ -420,6 +420,51 @@ def test_a_head_spread_over_many_rows_stays_one_head() -> None:
 
     rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Transportation Freight & Cartage")
     documents = f"{rule[2]} {rule[6]}"
-    for from_its_own_rows in ["Purchase Invoice", "GPS Photo", "Cash Voucher", "Payment Proof",
+    for from_its_own_rows in ["Purchase Invoice", "GPS Photo", "Cash Voucher", "UPI",
                               "Approval from TL/HOD", "Exception"]:
         assert from_its_own_rows in documents, f"{from_its_own_rows} was dropped"
+
+
+# ---------------------------------------------- what Expense_Master revised
+
+
+def test_the_master_no_longer_demands_a_gst_number() -> None:
+    """Several heads used to read "Invoice (Company Name & GST No)". This master
+    drops the GST number everywhere. A cash bill from an unregistered shop is
+    now ordinary, so nothing may fail a voucher for lacking one."""
+    for group, sub, doc, mandatory, pay, bill, instructions in ANNEXURE_1_RULES:
+        assert "gst no" not in f"{doc} {instructions}".lower(), f"{group} / {sub} still names a GST number"
+
+
+def test_payment_proof_was_renamed_to_upi_without_losing_the_check() -> None:
+    """The master now writes UPI where it used to write Payment Proof. That is
+    a change of wording, not of policy: the same heads must still require proof
+    of payment, or 49 heads would quietly stop asking for any."""
+    requiring = [(g, s) for g, s, d, m, p, b, i in ANNEXURE_1_RULES if p]
+    assert len(requiring) == 49, f"{len(requiring)} heads require payment proof, expected 49"
+
+    import re
+    names_upi = [(g, s, pay) for g, s, doc, m, pay, b, instr in ANNEXURE_1_RULES
+                 if re.search(r"\bupi\b", f"{doc} {instr}", re.I)]
+    assert names_upi, "no head names UPI; the rename was not picked up"
+    assert [(g, s) for g, s, pay in names_upi if not pay] == [], \
+        "a head names UPI but is not marked as requiring payment proof"
+
+
+def test_a_bank_transfer_still_counts_as_payment_though_the_master_says_upi() -> None:
+    """The master names one payment method; employees use several. Reading "UPI"
+    as UPI-only would disapprove a voucher paid by NEFT with the receipt
+    attached - a rule nobody wrote."""
+    from modules.ai_verifier import AnalyzedAttachment
+    from modules.voucher_validator import _is_payment_proof_doc
+
+    def att(**gemini) -> AnalyzedAttachment:
+        return AnalyzedAttachment(attachment_no="1", original_filename="p.pdf",
+                                  local_path=None, file_extension=".pdf", sha256_hash="x",
+                                  is_supported=True, is_readable=True, gemini_data=gemini)
+
+    for method in ["bank transfer", "neft", "rtgs", "imps", "card"]:
+        assert _is_payment_proof_doc(att(document_type="payment receipt",
+                                         payment_method=method,
+                                         transaction_reference="REF123")), method
+    assert not _is_payment_proof_doc(att(document_type="tax invoice", payment_method=""))

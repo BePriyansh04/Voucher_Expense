@@ -155,7 +155,9 @@ Rules:
 7. Use the voucher context below to fill satisfies_requirements (copy requirement strings exactly) and relevance_to_claim.
    A requirement written with "/" is satisfied by any one of the alternatives. A requirement joined with "&" (e.g. "Invoice & Payment Proof")
    may be split across several documents: list it if this document provides any one part. Qualifiers in brackets or after "with"
-   (e.g. "Invoice (Company Name & GST No)", "Original Invoice with Vehicle No") must be visibly met to list the requirement.
+   (e.g. "Invoice with Company Name", "Original Invoice with Vehicle No") must be visibly met to list the requirement.
+   Do not add a qualifier the requirement does not name: the master dropped the GST number from several heads, and
+   a document is not short of a requirement for lacking something nobody asked for.
    An approval requirement (e.g. "HOD Approval") is met only by a visible approval from that role: an email, signed note or approval screenshot.
    IMPORTANT: A single expense line (such as Food Expenses, Lodging, or Travel) may have MULTIPLE separate supporting documents from DIFFERENT vendors/restaurants or different dates during the tour whose amounts add up to the claimed amount (for example, two restaurant bills of INR 400 and INR 300 totaling INR 700, plus separate payment proofs). Do NOT mark a genuine bill or payment proof as "Not Relevant" or omit its satisfies_requirements merely because its individual amount is smaller than the claimed line amount or because it is from a different restaurant/vendor than another bill on the same voucher.
 8. Report tampering_indicators only for concrete visible signs. An ordinary phone photo or scan is not tampering.
