@@ -28,6 +28,30 @@ def test_every_expense_head_in_the_master_is_unique() -> None:
     assert len(keys) == len(set(keys))
 
 
+def test_heads_restored_by_the_updated_master_are_back() -> None:
+    """These three existed, vanished in the previous sheet, and are back in this
+    one. A head iERP still offers but the master has dropped sends every such
+    voucher to a reviewer, so losing one is not harmless."""
+    keys = {(normalize_label(g), normalize_label(s)) for g, s, *_ in ANNEXURE_1_RULES}
+    for group, sub in [
+        ("Food & Facility Expense", "Refreshment Expense"),
+        ("Official Tour Expense", "Food & beverage Expense"),
+        ("PMC Expense", "Insurance Expense"),
+    ]:
+        assert (normalize_label(group), normalize_label(sub)) in keys, f"{group} / {sub} is missing"
+
+
+def test_a_wrapped_head_name_is_not_read_as_its_own_head() -> None:
+    """The sheet has no merged cells: a head whose name wrapped onto a second
+    row shows up as a separate typed-in cell. Read literally it becomes a head
+    called "Renewal Charges", and the real one loses half its sub-heads."""
+    heads = {g for g, *_ in ANNEXURE_1_RULES}
+    for fragment in ["Renewal Charges", "& Accessories", "subscription Charge", "Charges"]:
+        assert fragment not in heads, f"{fragment!r} is half a head name, not a head"
+    assert "Software Subscription and Renewal Charges" in heads
+    assert "Membership/Entrance and subscription Charge" in heads
+
+
 def test_the_heads_accounts_added_are_present() -> None:
     """The point of the update. These heads did not exist before, so a voucher
     under one of them was rejected as not valid for its expense group."""
@@ -325,7 +349,7 @@ def test_a_head_the_master_has_never_heard_of_is_suspect_not_disapprove(tmp_path
         voucher_id="v1", line_no=1, voucher_no="GPV/1/26-27", employee_id="2154",
         employee_name="Test Person", project_name="Jaipur HO", voucher_date="01-Dec-2026",
         submission_date="01-Dec-2026", line_date="01-Dec-2026",
-        expense_group="Food & Facility Expense", expense_subgroup="Refreshment Exp.",
+        expense_group="Food & Facility Expense", expense_subgroup="Pet Grooming Allowance",
         amt_before_gst=300.0, cgst_per=0, sgst_per=0, igst_per=0,
         cgst_amt=0, sgst_amt=0, igst_amt=0,
         amount_including_tax=300.0, voucher_total_amount=300.0,
@@ -363,3 +387,24 @@ def test_a_head_used_under_the_wrong_group_is_still_disapproved(tmp_path: Path) 
         rules, [])
     assert report.expense_subgroup_verification.status == "FAIL"
     assert "Staff Welfare" in " ".join(report.expense_subgroup_verification.issues)
+
+
+def test_a_typo_in_the_group_name_does_not_disapprove_the_voucher(tmp_path: Path) -> None:
+    """iERP's dropdown offers "Transporation Freight & Cartage" - the head with
+    a letter missing. A live run disapproved 19 lines over that spelling."""
+    from modules.master_rules import resolve_group
+
+    rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
+    assert resolve_group("Transporation Freight & Cartage", rules.allowed_groups) == \
+        normalize_label("Transportation Freight & Cartage")
+    assert resolve_group("Repair & Maintenance-Others", rules.allowed_groups) == \
+        normalize_label("Repair & Maintenance Other")
+
+
+def test_an_invented_group_is_still_rejected(tmp_path: Path) -> None:
+    """The cutoff has to stay high enough that a head nobody recognises is not
+    quietly matched to the nearest real one."""
+    from modules.master_rules import resolve_group
+
+    rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
+    assert resolve_group("Completely Invented Head", rules.allowed_groups) is None

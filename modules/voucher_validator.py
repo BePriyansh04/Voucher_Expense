@@ -16,6 +16,7 @@ from modules.master_rules import (
     SupportingRequirement,
     normalize_label,
     requirement_components,
+    resolve_group,
     resolve_pair,
 )
 
@@ -336,8 +337,16 @@ def validate_voucher_line(
     grp_issues: list[str] = []
     if not grp_norm:
         grp_issues.append("Expense Group is missing.")
-    elif rules.allowed_groups and grp_norm not in rules.allowed_groups:
-        grp_issues.append(f"Expense Group '{line.expense_group}' is not an approved company expense head.")
+    elif rules.allowed_groups:
+        # Resolved, not looked up: iERP's dropdown offers "Transporation
+        # Freight & Cartage", which is this head with a letter missing. Failing
+        # on the spelling disapproves an ordinary voucher for a reason that has
+        # nothing to do with it.
+        matched = resolve_group(line.expense_group, rules.allowed_groups)
+        if matched is None:
+            grp_issues.append(f"Expense Group '{line.expense_group}' is not an approved company expense head.")
+        else:
+            grp_norm = matched
     grp_check = CategoryCheck(status="FAIL" if grp_issues else "PASS", issues=grp_issues)
 
     # D. Expense Subgroup Verification

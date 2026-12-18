@@ -85,96 +85,102 @@ def normalize_label(text: str | None) -> str:
 # by. Changing these changes what the agent approves, so the version below is
 # stored on every checked line - a line checked under an older master is checked
 # again rather than trusted.
-POLICY_VERSION = "v2.0-Desire-Expense-Heads"
+POLICY_VERSION = "v2.1-Desire-Expense-Master-Updated"
 
 # Official Annexure 1 mapping from Desire Energy Solutions Pvt. Ltd. Expense Voucher Policy
 ANNEXURE_1_RULES: list[tuple[str, str, str, bool, bool, bool, str]] = [
     # (Expense Group, Expense Subgroup, Required Document Type, Mandatory, Payment Proof Req, Bill Req, Additional Instructions)
-    # Generated from "Expenses head wise supporting", the expense master Accounts
+    # Generated from "Expense_Master_Updated", the expense master Accounts
     # maintains. The last column is that sheet's own exception wording, kept
     # verbatim: it is what tells a reviewer, and Gemini, when a missing invoice
     # is allowed and what has to be there instead.
-    ("Annual Certification Charges", "Annual Certification Charges", "Form copy + Payment Proof", True, True, True,
+    ("Annual Certification Charges", "Annual Certification Charges", "Form copy", True, False, True,
      ""),
-    ("Annual Certification Charges", "Annual DSC Charges", "INVOICE/UPI/CASH VOUCHER", True, True, True,
+    ("Annual Certification Charges", "Annual DSC Charges", "Payment Proof + INVOICE/UPI/CASH VOUCHER", True, True, True,
      ""),
     ("Consumable Material Expense", "Material Used at site Expense", "Invoice + UPI", True, True, True,
      "Exception 1 - If invoice are not available so cash voucher attach and GPS photo or UPI Payment more than 60 percent Cash voucher / GPS photo / UPI (More than 60%)"),
-    ("Consumable Material Expense", "Tools & Equipment", "Invoice + UPI", True, True, True,
+    ("Consumable Material Expense", "Tools & Equipment", "Payment Proof + Material Details (Item Description, Qty, Rate, Value) + UPI", True, True, True,
      "Exception 1 - If UPI are not available so cash voucher attach and GPS photo or UPI Payment more than 60 percent Cash voucher / GPS photo / Invoice"),
-    ("Festival Expense", "Festival Expense", "Invoice + Payment Proof - UPI", True, True, True,
+    ("Festival Expense", "Festival Expense", "Invoice + Payment Proof", True, True, True,
      "Exception - If invoice are not available and Voucher Amount <2000 then attach UPI/cash voucher and GPS photo cash voucher/UPI / GPS"),
+    ("Food & Facility Expense", "Refreshment Expense", "Invoice", True, False, True,
+     ""),
+    ("Food & Facility Expense", "On site Food Expense", "Payment Proof", True, True, True,
+     "Exception - if client refreshment expenses than approval on the basis cash voucher / UPI"),
+    ("Food & Facility Expense", "Daily Food Exp. (Vegetable, Grocery & etc.)", "Cash Voucher with Project Manager Sign which include Purpose, No of People & Location/Invoice/UPI", True, True, True,
+     "Exception- If cash voucher not attach than approval on the basis of - 1 Excel sheet attach with proper Grocery item & employee name. 2 UPI / cash voucher"),
+    ("Food & Facility Expense", "Utensil, Gas, Crockery, Cooking & etc. Expense", "Cash Voucher with Project Manager Sign which include Purpose, No of People & Location/Invoice/UPI", True, True, True,
+     "Exceptions- If Invoice and UPI are not provide than approval as per cash voucher - (utensils, gas,crockery) Cash voucher / GPS / UPI"),
     ("Food & Facility Expense", "Food & Facility Expense", "Invoice + Payment Proof", True, True, True,
      "Exceptions - If invoice or Payment proof are not available than 1 cash voucher (DA amount Detail clear day to day) Exception - If invoice are not available so approval than HOD Mail approval / cash voucher / Payment proof more than 50 %"),
-    ("Food & Facility Expense", "On site Food Expense", "Cash Voucher with Project Manager Sign which include Purpose, No of People & Location/Invoice/UPI", True, True, True,
-     "Exception - if client refreshment expenses than approval on the basis cash voucher / UPI"),
-    ("Food & Facility Expense", "Daily Food Exp. (Vegetable, Grocery & etc.)", "Exception- If cash voucher not attach than approval on the basis of - 1 Excel sheet attach with proper Grocery item & employee name. 2 UPI / cash voucher", True, True, True,
-     "Exception- If cash voucher not attach than approval on the basis of - 1 Excel sheet attach with proper Grocery item & employee name. 2 UPI / cash voucher"),
-    ("Food & Facility Expense", "Utensil, Gas, Crockery, Cooking & etc. Expense", "Cash voucher / GPS / UPI", True, True, True,
-     "Exceptions- If Invoice and UPI are not provide than approval as per cash voucher - (utensils, gas,crockery)"),
-    ("Guest House Facility", "Water Expense", "Invoice + Payment Proof - UPI", True, True, True,
+    ("Guest House Facility", "Water Expense", "Invoice", True, True, True,
      "Exception - If water expenses Invoice and upi not available than approval On the basis of Cash payment voucher/UPI / GPS photo"),
-    ("Guest House Facility", "Guest house Cleaning Expense", "cash voucher with full details (date, Name) / UPI payment proof", True, True, True,
-     "Exceptions - if cleaning expenses are incurred than approval on the basis of"),
-    ("Guest House Facility", "Guest House Repair & Maintenance", "INVOICE/cash voucher + UPI", True, True, True,
+    ("Guest House Facility", "Guest house Cleaning Expense", "Payment Proof", True, True, True,
+     "Exceptions - if cleaning expenses are incurred than approval on the basis of cash voucher with full details (date, Name) / UPI payment proof"),
+    ("Guest House Facility", "Guest House Repair & Maintenance", "Cash Voucher with full details - Name , Contact No + INVOICE/cash voucher + UPI", True, True, True,
      ""),
-    ("Guest House Facility", "Guest House Setup Expense", "INVOICE/cash voucher + UPI and GPS photo", True, True, True,
+    ("Guest House Facility", "Guest House Setup Expense", "Cash Voucher with full details - Name , Contact No + INVOICE/cash voucher + UPI and GPS photo", True, True, True,
      ""),
     ("Insurance Vehicle", "Vehicle Insurance", "Policy Copy cum Invoice + Payment Proof", True, True, True,
      ""),
-    ("Legal Agreements & Documentation charges", "All Agreements Charges", "Agreement Copy", True, False, True,
+    ("Legal Agreements & Documentation Charges", "All Agreements Charges", "Agreement Copy", True, False, True,
      ""),
-    ("Legal Agreements & Documentation charges", "Stamp Duty Charge", "Payment Proof / Cash Voucher with full details - Name, Contact No", True, True, True,
+    ("Legal Agreements & Documentation Charges", "Stamp Duty Charge", "Payment Proof / Cash Voucher with full details - Name, Contact No", True, True, True,
      ""),
-    ("Loading & Unloading Charges", "Loading & Unloading Charges", "Purchase Invoice / Delivery Challan / E-way Bill & LR Copy + GPS Photo - Front and back with material + Payment Proof + Cash Voucher with full details - Name, Sign, Contact No.", True, True, True,
+    ("Loading & Unloading Charges", "Loading & Unloading Charges", "Purchase Invoice / Delivery Challan / E-way Bill & LR Copy + GPS Photo - Front and back with material + Payment Proof + Approval from TL/Project Team/HOD if amount is more than Rs.2000 + Cash Voucher with full details - Name, Sign, Contact No.", True, True, True,
      "Exception - If above document are not Attach than approval on the basis of Labour hire cash voucher / UPI / GPS photo"),
     ("Membership/Entrance and subscription Charge", "Membership/Entrance and subscription Charge", "Invoice / Receipt & Payment Proof with HOD approval + Invoice / Receipt & Payment Proof with HOD approval", True, True, True,
      ""),
-    ("Official Tour Expense", "Diesel & Petrol Expense", "Original Invoice with Vehicle No + Payment Proof", True, True, True,
+    ("Official Tour Expense", "Diesel & Petrol Expense", "Original Invoice with Vehicle No", True, False, True,
      ""),
-    ("Official Tour Expense", "Fastag/ Toll tax", "Statement of Fastag/UPI (Vehicle No. attached with UPI screenshot)", True, True, True,
+    ("Official Tour Expense", "Fastag/ Toll tax", "Log Book + Statement of Fastag/UPI (Vehicle No. attached with UPI screenshot)", True, True, True,
      ""),
-    ("Official Tour Expense", "Boarding & lodging Expense", "Invoice / UPI", True, True, True,
-     "If boarding and lodging expenses incurred than approval on the basis of"),
-    ("Official Tour Expense", "Taxi / Fare Charge", "cash voucher/UPI", True, True, True,
-     "If taxi/fare charges incurred than approval on the basis of"),
-    ("Operation & Maintenance", "Site Maintenance Repair Expense", "Invoice / Payment Proof (or both) + GPS Photo", True, True, True,
+    ("Official Tour Expense", "Boarding & lodging Expense", "Payment Proof", True, True, True,
+     "If boarding and lodging expenses incurred than approval on the basis of Invoice / UPI"),
+    ("Official Tour Expense", "Taxi / Fare Charge", "Statement of Fastag", True, True, True,
+     "If taxi/fare charges incurred than approval on the basis of cash voucher/UPI"),
+    ("Official Tour Expense", "Food & beverage Expense", "Invoice Company Name & GST No & Payment Proof", True, True, True,
      ""),
-    ("Operation & Maintenance", "Plant & Machinery Repair Expense", "UPI payment proof is clearly / Invoice", True, True, True,
-     "Exception - If Payment date of invoice pre or post 10 days approval on the basis of Upi payment proof.."),
-    ("Operation & Maintenance", "Loaring /Unloaring of Pump Motor In Tubewell", "cash voucher/Invoice/Excel sheet (expenses wise) / UPI (More than 60 %)", True, True, True,
-     "if Loring/Unloaring of pump house than approval on the basis of"),
-    ("Operation & Maintenance", "Wages & labour hiring charge", "Cash payment voucher / GPS photo", True, True, False,
-     "- If wages and labour hiring than approval on the basis of -"),
-    ("Other Expense", "News Paper Expense", "Invoice + Payment Proof", True, True, True,
+    ("Operation & Maintenance", "Site Maintenance Repair Expense", "Invoice / Payment Proof (or both)", True, True, True,
      ""),
-    ("Other Expense", "First Aid Expense", "cash voucher (with detail) / GPS photo", True, False, True,
-     "Exceptions If first aid expenses incurred than approval on the basis -"),
-    ("Other Expense", "Other Exp. Project", "Invoice + Payment Proof", True, True, True,
+    ("Operation & Maintenance", "Plant & Machinery Repair Expense", "GPS Photo", True, True, True,
+     "Exception - If Payment date of invoice pre or post 10 days approval on the basis of Upi payment proof.. UPI payment proof is clearly / Invoice"),
+    ("Operation & Maintenance", "Loaring /Unloaring of Pump Motor In Tubewell", "Cash Voucher with full details - Reason, Name, Sign, & Contact No.", True, True, True,
+     "if Loring/Unloaring of pump house than approval on the basis of cash voucher/Invoice/Excel sheet (expenses wise) / UPI (More than 60 %)"),
+    ("Operation & Maintenance", "Wages & labour hiring charge", "Cash Voucher with full details - Reason, Name, Sign, & Contact No.", True, True, True,
+     "- If wages and labour hiring than approval on the basis of - Cash payment voucher / GPS photo"),
+    ("Other Expense", "News Paper Expense", "Invoice", True, False, True,
+     ""),
+    ("Other Expense", "First Aid Expense", "Payment Proof", True, True, True,
+     "Exceptions If first aid expenses incurred than approval on the basis - cash voucher (with detail) / GPS photo"),
+    ("Other Expense", "Other Exp. Project", "Pre-Approval from HOD / PD", True, True, True,
      "Exception If other expenses more than Rs 10000 than allowed HOD approval (mail approval supporting) cash voucher/ Invoice /UPI"),
     ("PMC Expense", "Loading/Unloading Charges", "Purchase Invoice / Delivery Challan / E-way Bill & LR Copy", True, False, True,
      ""),
     ("PMC Expense", "Loading/Unloading Charges Internal Stock Transfer", "GPS Photo", True, False, False,
      ""),
-    ("PMC Expense", "Freight & Transportation", "Cash Voucher - Name,", True, False, True,
+    ("PMC Expense", "Freight & Transportation", "Cash Voucher with full details - Name, Sign , Contact No.", True, False, True,
      ""),
-    ("PMC Expense", "Freight & Transportation Internal Stock Transfer", "Payment Proof if amount is more than Rs.2000 - UPI etc..", True, True, False,
+    ("PMC Expense", "Freight & Transportation Internal Stock Transfer", "Approval from TL/HOD if amount is more than Rs.2000", True, True, False,
      "- If wages and labour hiring than approval on the basis of - Cash payment voucher / GPS photo"),
+    ("PMC Expense", "Insurance Expense", "Payment Proof if amount is more than Rs.2000 - UPI etc.", True, True, False,
+     ""),
     ("PMC Expense", "Legal expenses", "Agreement document / cash voucher attach", True, False, True,
      "Exception - If Legal expenses head fill Suppoting required for Approval -"),
     ("Power & Fuel Expense", "Diesel & Petrol Expense", "Invoice & Payment Proof", True, True, True,
      ""),
-    ("Printing & Stationary Expense", "Courier Expense", "Courier slip / UPI", True, True, True,
-     "Exception - If courier expenses fill in sub heading approval than"),
-    ("Printing & Stationary Expense", "Printing & Stationary Expense", "Invoice + Payment Proof", True, True, True,
+    ("Printing & Stationary Expense", "Courier Expense", "Invoice with Company Name & GST No", True, True, True,
+     "Exception - If courier expenses fill in sub heading approval than Courier slip / UPI"),
+    ("Printing & Stationary Expense", "Printing & Stationary Expense", "Payment Proof", True, True, True,
      "Exception - if fill in printing and stationary voucher approval than amount not more than 1000 GPS photo / cash voucher / cash memo / UPI (more than 50 %)"),
-    ("Pure Agent Expense", "Repair & Maintenance Vehicle", "Invoice - with respective Company Name, GST No", True, False, True,
+    ("Pure Agent Expense", "Repair & Maintenance Vehicle", "Invoice - with respective Company Name, GST No + Invoice - with respective Company Name, GST No + Payment Proof + Payment Proof + GPS Photo", True, True, True,
      ""),
-    ("Pure Agent Expense", "Tyre Replace", "Payment Proof + GPS Photo", True, True, True,
+    ("Pure Agent Expense", "Insurance Expense", "GPS Photo + Policy Copy cum Invoice + Payment Proof/Cash voucher", True, True, True,
+     ""),
+    ("Pure Agent Expense", "Tyre Replace", "Policy copy", True, True, True,
      "Exception - if expenses incurred not more than Rs 1000 than approval on the basis Exception - 2 If invoice or UPI not attach than approval on the basis of GPS photo (with Vehicle no.) / UPI / cash voucher / Invoice /UPI / GPS"),
-    ("Pure Agent Expense", "Insurance Expense", "Policy Copy cum Invoice + Payment Proof/Cash voucher", True, True, True,
-     ""),
-    ("Repair & Maintenance -Computer& accessories", "Repair & Maintenance -Computer & Accessories", "Invoice & Payment Proof", True, True, True,
+    ("Repair & Maintenance -Computer & Accessories", "Repair & Maintenance -Computer & Accessories", "Invoice & Payment Proof with IT Department Approval + Invoice & Payment Proof with IT Department Approval", True, True, True,
      "Exception -1 If cartage refilling than approval on the basis of without IT department approval amount not more than 2000 Invoice/cash voucher/cash memo/UPI / GPS photo attach"),
     ("Repair & Maintenance Other", "Ro Repair Expense", "Invoice", True, False, True,
      ""),
@@ -182,19 +188,19 @@ ANNEXURE_1_RULES: list[tuple[str, str, str, bool, bool, bool, str]] = [
      ""),
     ("Repair & Maintenance Other", "AC Repair Maintenance", "Approval from TL/HOD if amount is more than Rs.2000", True, True, True,
      "Exception-1 if invoice and UPI are not available than approval on the basis of amount not more than Rs. 2000 Cash voucher / cash memo / UPI / invoice / GPS photo"),
-    ("Repair & Maintenance Vehicle", "Repair & Maintenance Vehicle Expense", "", False, False, False,
+    ("Repair & Maintenance Vehicle", "Repair & Maintenance Vehicle Expense", "Invoice - with Company Name & GST No & Payment Proof", True, True, True,
      ""),
-    ("Repair & Maintenance Vehicle", "Tyre & Accessories Replacement Exp.", "Invoice - with Company Name & GST No & Payment Proof", True, True, True,
+    ("Repair & Maintenance Vehicle", "Tyre & Accessories Replacement Exp.", "Pre-Approval from Admin Department", True, True, True,
      "Exception-1 If Invoice are not available than approval on the basis of amount not more than Rs.2000 Exception 2 If invoice are more than Rs 2000 than approval on the basis of Cash voucher/Cash Memo/UPI/Invoice / GPS photo / Invoice / GPS photo / Payment proof (UPI/Cash voucher)"),
     ("Rewards & Recognition", "Kaizen Rewards", "Invoice & Payment Proof", True, True, True,
      ""),
     ("Rewards & Recognition", "Miscellaneous Rewards", "Approval from HR Department", True, False, False,
      ""),
-    ("Software Subscription and Renewal charges", "Software Subscription and Renewal Charges", "Invoice & Payment Proof + Invoice & Payment Proof", True, True, True,
+    ("Software Subscription and Renewal Charges", "Software Subscription and Renewal Charges", "Invoice & Payment Proof with HOD Approval + Invoice & Payment Proof with HOD Approval", True, True, True,
      ""),
-    ("Staff Welfare Expense", "Birthday celebrations Expense", "Invoice /cash voucher", True, False, True,
+    ("Staff Welfare Expense", "Birthday celebrations Expense", "Invoice with Company Name & GST No + Invoice /cash voucher", True, False, True,
      ""),
-    ("Staff Welfare Expense", "Department Treat", "Payment Proof - UPI", True, True, False,
+    ("Staff Welfare Expense", "Department Treat", "Payment Proof & HOD Approval", True, True, False,
      ""),
     ("Stock Insurance Expense", "Stock At Godown Insurance", "Policy copy cum Invoice", True, False, True,
      ""),
@@ -202,15 +208,15 @@ ANNEXURE_1_RULES: list[tuple[str, str, str, bool, bool, bool, str]] = [
      ""),
     ("Telephone & Mobile Expense", "Mobile Bill", "Invoice / Bill copy", True, False, True,
      ""),
-    ("Telephone & Mobile Expense", "Internet Bill", "Payment Proof - UPI", True, True, True,
+    ("Telephone & Mobile Expense", "Internet Bill", "Payment Proof", True, True, True,
      "Exception - If Invoice are not available than UPI payment screenshot attach With vendor name. Exception - If Payment proof are not available than Approval on the basis of Invoice Exceptions - If invoice are not raised Desire name so we can approve particular name of bill ."),
     ("Testing Expense", "Testing At Site", "Invoice with Company Name & GST No", True, False, True,
      ""),
-    ("Testing Expense", "Testing Fees to Govt.", "Payment Proof + PD Approval", True, True, False,
+    ("Testing Expense", "Testing Fees to Govt.", "Payment Proof + Payment Proof + PD Approval", True, True, False,
      ""),
     ("Training & Development", "Training & Development", "Invoice & Payment Proof", True, True, True,
      ""),
-    ("Transportation Freight & Cartage", "Transportation Freight & Cartage", "Purchase Invoice / Delivery Challan / E-way Bill & LR Copy + GPS Photo + Cash Voucher with full details - Name/Payment proof", True, True, True,
+    ("Transportation Freight & Cartage", "Transportation Freight & Cartage", "Purchase Invoice / Delivery Challan / E-way Bill & LR Copy + GPS Photo + Cash Voucher with full details - Name, Sign, Contact No. + Approval from TL/HOD if amount is more than Rs.2000 + Payment Proof + Cash Voucher with full details - Name/Payment proof", True, True, True,
      "Exception - 1 If Amount read only on Cash voucher or UPI payment proof - - If wages and labour hiring than approval on the basis of - GPS photo / cash voucher / UPI payment / Cash payment voucher / GPS photo"),
     ("Rent", "Guest house Rent", "Cash voucher / UPI", True, True, True,
      ""),
@@ -301,6 +307,27 @@ class SupportingRequirement:
 # Only near-identical labels are joined, and only when the exact name is not
 # found, so two genuinely different heads cannot be merged.
 CLOSE_ENOUGH = 0.92
+
+
+def resolve_group(group: str, known: Any) -> str | None:
+    """Find an expense group among `known`, allowing for a typo in iERP's own
+    dropdown. Same cutoff, and the same reason: "Transporation Freight &
+    Cartage" is a real head spelled wrong, not an unapproved one."""
+    import difflib
+
+    key = normalize_label(group)
+    if not known or key in known:
+        return key if key in known else None
+
+    best, best_score = None, 0.0
+    for candidate in known:
+        score = difflib.SequenceMatcher(None, key, candidate).ratio()
+        if score > best_score:
+            best, best_score = candidate, score
+    if best is not None and best_score >= CLOSE_ENOUGH:
+        logger.info("Read expense group %r as %r (%.0f%% match).", group, best, best_score * 100)
+        return best
+    return None
 
 
 def resolve_pair(group: str, subgroup: str, known: Any) -> tuple[str, str] | None:
