@@ -408,3 +408,18 @@ def test_an_invented_group_is_still_rejected(tmp_path: Path) -> None:
 
     rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
     assert resolve_group("Completely Invented Head", rules.allowed_groups) is None
+
+
+def test_a_head_spread_over_many_rows_stays_one_head() -> None:
+    """A head with several documents and exceptions fills a row per document -
+    "Transportation Freight & Cartage" takes twelve. Those are one head with
+    twelve lines, not twelve heads, and must collapse into a single rule
+    carrying every one of its documents."""
+    keys = [(normalize_label(g), normalize_label(s)) for g, s, *_ in ANNEXURE_1_RULES]
+    assert len(keys) == len(set(keys)), "a head pair is listed twice"
+
+    rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Transportation Freight & Cartage")
+    documents = f"{rule[2]} {rule[6]}"
+    for from_its_own_rows in ["Purchase Invoice", "GPS Photo", "Cash Voucher", "Payment Proof",
+                              "Approval from TL/HOD", "Exception"]:
+        assert from_its_own_rows in documents, f"{from_its_own_rows} was dropped"
