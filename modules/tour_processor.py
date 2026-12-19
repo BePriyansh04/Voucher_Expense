@@ -34,6 +34,13 @@ COMPONENTS: dict[str, tuple[int, str]] = {
 }
 
 
+def _month_key(date_s: str) -> str:
+    """"04-Dec-2026" -> "Dec-2026". An unparsable date keeps its own key rather
+    than joining every other date in one bucket."""
+    parts = (date_s or "").strip().split("-")
+    return "-".join(parts[1:]) if len(parts) >= 3 else (date_s or "").strip()
+
+
 def _parse_dt(date_s: str, time_s: str) -> datetime | None:
     for fmt in ("%d-%b-%Y %I:%M %p", "%d-%b-%Y %H:%M", "%d-%m-%Y %I:%M %p"):
         try:
@@ -89,6 +96,15 @@ def normalize_tour_record(record: TourVoucherRecord, tada: TADARules) -> list[No
         d["lodging"] += li.lodging
         d["daily_allowance"] += li.daily_allowance
         d["food"] += li.food_expenses
+        d["auto"] += li.auto_charges
+
+    # Check point 5 caps auto at Rs 1,000 for a month, not for a day, so the
+    # month's total has to travel with the line - a voucher spanning a month
+    # end holds two of them.
+    per_month: dict[str, float] = defaultdict(float)
+    for li in record.tour_lines:
+        if li.auto_charges > 0:
+            per_month[_month_key(li.visit_date)] += li.auto_charges
 
     voucher_ctx: dict[str, Any] = {
         "tour_voucher_type": record.tour_voucher_type,
@@ -104,6 +120,7 @@ def normalize_tour_record(record: TourVoucherRecord, tada: TADARules) -> list[No
         "supporting_doc_remark": record.supporting_doc_remark,
         "self_declaration": record.self_declaration,
         "per_date": {k: dict(v) for k, v in per_date.items()},
+        "per_month_auto": dict(per_month),
     }
 
     out: list[NormalizedVoucherLine] = []

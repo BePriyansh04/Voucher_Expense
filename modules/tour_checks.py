@@ -27,6 +27,12 @@ from modules.tada_rules import (
 _PLACEHOLDER_REMARK = "please enter here remarks"
 
 
+def _month_key(date_s: str) -> str:
+    """"04-Dec-2026" -> "Dec-2026", matching the keys tour_processor builds."""
+    parts = (date_s or "").strip().split("-")
+    return "-".join(parts[1:]) if len(parts) >= 3 else (date_s or "").strip()
+
+
 def _inr(x: float) -> str:
     return f"INR {x:,.2f}"
 
@@ -162,9 +168,20 @@ def check_tada(line: Any, tada: TADARules | None):
                 )
 
     elif comp in ("auto_cash", "auto_upi"):
-        cap = tada.s("auto_upi_max")
+        cap = tada.s("site_auto_max")
         if amount > cap + tol:
-            issues.append(f"Auto charges {_inr(amount)} on {date} exceed the TADA limit of {_inr(cap)} (5iv).")
+            issues.append(f"Auto charges {_inr(amount)} on {date} exceed the limit of {_inr(cap)} (TADA 5iv, check point 4).")
+        # Check point 5: auto charged monthly is approved up to Rs 1,000 for
+        # the month. Each ride can sit under the per-ride limit and the month
+        # still go over, which is the whole point of a monthly cap.
+        month_cap = tada.s("monthly_auto_max")
+        month = _month_key(date)
+        month_total = float((tour.get("per_month_auto") or {}).get(month, 0.0))
+        if month_total > month_cap + tol and month_total > amount:
+            issues.append(
+                f"Auto charges total {_inr(month_total)} for {month} across this voucher, over the monthly "
+                f"limit of {_inr(month_cap)} (check point 5)."
+            )
 
     elif comp == "lodging":
         if short_tour:

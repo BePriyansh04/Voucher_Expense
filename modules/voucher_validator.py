@@ -502,7 +502,16 @@ def validate_voucher_line(
                 "ERP voucher claims GST component, but no valid GST tax invoice with supplier GSTIN was verified."
             )
 
-    allowance_only = line_req is not None and not line_req.bill_required and not line_req.payment_proof_required
+    # An allowance line - DA, per-km - carries no documents, so there is no
+    # document amount to check against. A check-point line carries one of
+    # several, which is not the same thing: its amount must still be checked,
+    # or every fare and food line would stop being compared to its bill.
+    allowance_only = (
+        line_req is not None
+        and not line_req.bill_required
+        and not line_req.payment_proof_required
+        and not getattr(line_req, "any_one_of", False)
+    )
     if (
         not allowance_only
         and evidence.attachments
@@ -556,6 +565,11 @@ def validate_voucher_line(
     mandatory = req.mandatory if req is not None else True
     bill_required = req.bill_required if req is not None else True
     pay_required = req.payment_proof_required if req is not None else (line.amount_including_tax > rules.max_cash_payment)
+    # The tour check points approve several lines "on the basis of" a choice -
+    # "Ticket / UPI", "Cash voucher / UPI". One of them settles the claim, so
+    # neither a bill nor a payment proof is demanded on its own; what is
+    # demanded is that something readable is attached.
+    any_one_of = bool(getattr(req, "any_one_of", False))
 
     # iERP's Voucher Category decides whether a tour claim is supposed to carry
     # documents at all. DPMS and O&M vouchers are raised from system data and
@@ -606,7 +620,7 @@ def validate_voucher_line(
                 "A reviewer has to decide what this claim needs."
             )
     elif scoped_mode and not scoped_atts:
-        if mandatory and (bill_required or pay_required):
+        if mandatory and (bill_required or pay_required or any_one_of):
             req_desc = req.required_document_type if req else "supporting invoice/receipt"
             doc_issues.append(
                 f"No bill / ticket found for this {line.expense_subgroup.lower()} claim "
@@ -728,6 +742,15 @@ def validate_voucher_line(
                     else "Missing mandatory digital payment proof / UPI screenshot (payment > INR 2,000 or required by Annexure 1 without sealed invoice <= INR 5,000)."
                 )
 
+            # A check-point line is settled by any one of the documents it
+            # names. Something readable is attached but none of them is, so
+            # the claim rests on nothing the policy accepts.
+            if any_one_of and not (has_bill or has_payment_proof or has_self_decl_le_500):
+                doc_issues.append(
+                    f"Nothing among the supporting documents settles this {line.expense_subgroup.lower()} claim "
+                    f"(TA/DA Policy: {req.required_document_type if req else 'see policy'} - any one of these)."
+                )
+
             if not merchant_identified:
                 doc_uncertainties.append("Vendor / merchant or payee name could not be identified on supporting evidence.")
             if unclear_upi_ref:
@@ -745,7 +768,19 @@ def validate_voucher_line(
                     continue
                 if has_self_decl_le_500 and any(t in low for t in ("invoice", "bill", "receipt", "cash voucher")):
                     continue
+                # "Ticket / UPI" is one requirement met by either document.
+                # Gemini is told to copy the requirement string, but a reader
+                # that ticks the alternative it actually saw has still met it,
+                # and holding out for the exact phrasing would report a gap
+                # where none exists.
+                alternatives = [normalize_label(a) for a in comp.split("/") if a.strip()]
                 if normalize_label(comp) in satisfied_components:
+                    continue
+                if len(alternatives) > 1 and any(
+                    a in satisfied_components
+                    or any(a and (a in tick or tick in a) for tick in satisfied_components)
+                    for a in alternatives
+                ):
                     continue
                 where = (
                     f"the {ai_read_ok} supporting document(s) Gemini could read"

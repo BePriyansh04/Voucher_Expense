@@ -17,7 +17,7 @@ from typing import Any
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 
-POLICY_VERSION = "TADA DESPL/SOP/HR/168/00 rev 23-May-2024"
+POLICY_VERSION = "TADA DESPL/SOP/HR/168/00 rev 23-May-2024 + tour check points"
 
 # --------------------------------------------------------------------------
 # Designation bands. Order matters: the first pattern that matches wins, so the
@@ -99,6 +99,13 @@ DEFAULT_SETTINGS: dict[str, float] = {
     "full_day_min_hours": 24.0,           # 6: < 24 h -> half DA, no lodging
     "claim_within_days": 7.0,             # 6b fill voucher within 7 days
     "amount_tolerance": 1.0,              # rounding
+    # Tour check points. These sit on top of the policy above, which is why
+    # they are separate settings rather than edits to the ones above: the
+    # policy's own 5iv limits still describe a remote-location auto, and these
+    # describe the cases the check points add.
+    "online_cab_max": 500.0,              # check point 3: cab or bike booked online
+    "site_auto_max": 500.0,               # check point 4: auto to site, as approved
+    "monthly_auto_max": 1000.0,           # check point 5: auto charged monthly
 }
 
 # --------------------------------------------------------------------------
@@ -106,26 +113,39 @@ DEFAULT_SETTINGS: dict[str, float] = {
 # and for Gemini's requirement ticks. "Payment proof is mandatory in all cases".
 # --------------------------------------------------------------------------
 TOUR_GROUP = "Tour Expense"
-TOUR_REQUIREMENTS: list[tuple[str, str, bool, bool, bool, str]] = [
-    # (subgroup, required documents, mandatory, payment proof req, bill req, instructions)
+TOUR_REQUIREMENTS: list[tuple[str, str, bool, bool, bool, str, bool]] = [
+    # (subgroup, required documents, mandatory, payment proof req, bill req, instructions, any one of)
     ("Personal Vehicle (per km)", "Prior written HOD approval for personal vehicle", True, False, False,
-     "TADA 5i: reimbursed per km (two-wheeler Rs 3.35, four-wheeler Rs 10); claim without prior HOD approval is rejected. Toll is covered."),
-    ("Company / Rental Vehicle", "Vehicle Requisition Form with HOD approval", True, False, False,
-     "TADA 5ii: users of company or rental vehicles are not eligible for TA."),
-    ("Public Transport Fare", "Travel ticket / booking invoice + Payment Proof", True, True, True,
-     "TADA 5iii/iv: ticket or online booking plus payment proof; class as per designation."),
-    ("Local Auto Charges (up to Rs 200)", "Cash Voucher", True, False, False,
-     "TADA 5iv: auto in remote locations; up to Rs 200 can be claimed through a cash voucher."),
-    ("Local Auto Charges (Rs 200-500)", "UPI Payment Proof", True, True, False,
-     "TADA 5iv: Rs 200-500 needs UPI payment; above Rs 500 not allowed."),
+     "TADA 5i: reimbursed per km (two-wheeler Rs 3.35, four-wheeler Rs 10); claim without prior HOD approval is rejected. "
+     "Toll is covered. Check point 12: where the employee claims DA instead on a personal-vehicle voucher, the DA line "
+     "needs no supporting document.", False),
+    ("Company / Rental Vehicle", "Petrol slip / UPI", True, False, False,
+     "TADA 5ii: users of company or rental vehicles are not eligible for TA. Check point 11: travelling on a company "
+     "vehicle is approved on a petrol slip or UPI. Check point 1: food claimed on such a tour is approved on a cash "
+     "voucher, calculated day wise.", True),
+    ("Public Transport Fare", "Ticket / UPI", True, False, False,
+     "TADA 5iii: class as per designation. Check point 7: a bus or train journey, as approved, is settled by the ticket "
+     "or by UPI - either one, not both. Check point 3: a cab or bike booked online is approved on a cash voucher, UPI or "
+     "the booking invoice, up to Rs 500.", True),
+    ("Local Auto Charges (up to Rs 200)", "Cash voucher / UPI", True, False, False,
+     "TADA 5iv: auto in remote locations. Check point 4: an auto to site, as approved, is settled by a cash voucher or "
+     "UPI up to Rs 500 - the policy's Rs 200 cash-voucher ceiling does not apply to it.", True),
+    ("Local Auto Charges (Rs 200-500)", "Cash voucher / UPI", True, False, False,
+     "TADA 5iv with check point 4: a cash voucher is accepted up to Rs 500, not only UPI. Check point 5: auto charged "
+     "monthly is approved on a cash voucher up to Rs 1,000 for the month.", True),
     ("Lodging", "Hotel invoice + Payment Proof", True, True, True,
-     "TADA 6: lodging only for tours over 24 hours; cap by designation and city (excl. GST)."),
+     "TADA 6: lodging only for tours over 24 hours; cap by designation and city (excl. GST).", False),
     ("Daily Allowance", "", False, False, False,
-     "TADA 6a: DA per day by designation and city; half DA for tours under 24 hours."),
-    ("Food Expenses", "Food bill + Payment Proof", True, True, True,
-     "TADA 6a: no meal expenses over and above the DA."),
-    ("Other Expenses", "Bill / receipt + Payment Proof", True, True, True,
-     "TADA 5i: toll is covered for personal vehicles; other costs need justification."),
+     "TADA 6a: DA per day by designation and city; half DA for tours under 24 hours. Check point 12: DA needs no "
+     "supporting document. Check point 2: where several days of food are claimed within DA, a cash voucher covering "
+     "those days is what approves it.", False),
+    ("Food Expenses", "Cash voucher / Food bill", True, False, False,
+     "TADA 6a: no meal expenses over and above the DA. Check point 1: food on a company-vehicle tour is approved on a "
+     "cash voucher with the amount calculated day wise.", True),
+    ("Other Expenses", "Toll statement / UPI", True, False, False,
+     "TADA 5i: toll is covered for personal vehicles. Check point 8: other expenses during a tour are approved on a "
+     "toll statement or UPI.", True),
+
 ]
 
 
@@ -410,13 +430,13 @@ def register_tour_rules(rules: Any, tada: TADARules) -> None:
 
     g = normalize_label(TOUR_GROUP)
     rules.allowed_groups.add(g)
-    for sub, docs, mandatory, pay, bill, notes in TOUR_REQUIREMENTS:
+    for sub, docs, mandatory, pay, bill, notes, any_one in TOUR_REQUIREMENTS:
         s = normalize_label(sub)
         rules.allowed_mappings[(g, s)] = True
         rules.supporting_requirements[(g, s)] = SupportingRequirement(
             expense_group=TOUR_GROUP, expense_subgroup=sub, required_document_type=docs,
             mandatory=mandatory, payment_proof_required=pay, bill_required=bill,
-            additional_instructions=notes, no_exemptions=True,
+            additional_instructions=notes, no_exemptions=True, any_one_of=any_one,
         )
     rules.tada = tada
 

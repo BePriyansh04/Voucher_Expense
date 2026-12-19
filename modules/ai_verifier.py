@@ -76,6 +76,18 @@ def build_voucher_context(lines: list[Any], rules: Any) -> str:
             "Under the TA/DA policy, payment proof is mandatory for every bill; a personal vehicle claim "
             "needs prior written HOD approval; DA needs no bill. "
         )
+        # The check points approve several lines on any ONE of the documents
+        # they name, which contradicts the blanket "payment proof for every
+        # bill" above. Left unsaid, the model reports a missing payment proof
+        # beside a ticket that already settles the claim.
+        out.append(
+            "Tour check points, which override the line above where they differ: a bus or train journey is "
+            "settled by the TICKET or by UPI, either one alone; an auto or an online cab or bike booking by a "
+            "CASH VOUCHER or UPI or the booking invoice; food by a CASH VOUCHER (day-wise) or a food bill; "
+            "other tour expenses by a TOLL STATEMENT or UPI; a company vehicle by a PETROL SLIP or UPI; and DA "
+            "by nothing at all. Where one of these is attached, do not report the others as missing. "
+            "Where an invoice and a UPI screenshot show the SAME amount they are one payment, not two."
+        )
         from modules.tada_rules import supporting_waiver
 
         waived, why = supporting_waiver(tour.get("voucher_category"),

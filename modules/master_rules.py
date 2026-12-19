@@ -289,6 +289,12 @@ class SupportingRequirement:
     # True for tour lines: no sealed-invoice / self-declaration exemptions
     # (TADA 6b: payment proof is mandatory in all cases).
     no_exemptions: bool = False
+    # True where the tour check points approve "on the basis of" a choice of
+    # documents - "Ticket / UPI", "Cash voucher / UPI / booking invoice". Any
+    # one of them settles the claim, so demanding a bill AND a payment proof
+    # would fail a voucher the policy accepts. Something must still be
+    # attached; the choice is which, not whether.
+    any_one_of: bool = False
 
     def document_unspecified(self) -> bool:
         """True when the master lists this head but never says what supports it.

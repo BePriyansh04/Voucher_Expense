@@ -268,14 +268,20 @@ def test_air_travel_above_entitlement(rules) -> None:
     assert _tada(_public(rules, vehicle="Cab", fare="210")[0], rules).status == "PASS"
 
 
-def test_auto_above_500_fails_and_200_500_needs_upi(rules) -> None:
+def test_auto_above_500_fails_and_a_cash_voucher_now_covers_200_to_500(rules) -> None:
+    """Check point 4: an auto to site, as approved, is settled by a cash voucher
+    or UPI up to Rs 500. The policy's own 5iv made UPI mandatory above Rs 200;
+    the check point lifts that, so a cash voucher is no longer a finding. The
+    Rs 500 ceiling itself stands."""
     from modules.master_rules import normalize_label
 
     assert _tada(_pick(_public(rules, auto="650"), "Local Auto"), rules).status == "FAIL"
     mid = _pick(_public(rules, auto="350"), "Local Auto")
     assert mid.expense_subgroup == "Local Auto Charges (Rs 200-500)"
     key = (normalize_label("Tour Expense"), normalize_label(mid.expense_subgroup))
-    assert rules.supporting_requirements[key].required_document_type == "UPI Payment Proof"
+    req = rules.supporting_requirements[key]
+    assert req.required_document_type == "Cash voucher / UPI"
+    assert req.any_one_of and not req.payment_proof_required
 
 
 def test_unknown_designation_and_city_mismatch_are_suspect(rules) -> None:
@@ -326,14 +332,27 @@ def test_personal_vehicle_without_hod_approval_is_disapproved(rules) -> None:
     assert "HOD approval" in report.supporting_doc_verification.issues[0]
 
 
-def test_tour_bill_needs_payment_proof_even_if_sealed_and_small(rules) -> None:
-    # Cash vouchers exempt a sealed invoice <= INR 5,000 from payment proof; TADA does not.
-    line = _public(rules, vehicle="Bus", fare="450")[0]
-    bill = _att("ticket.pdf", document_type="Bus ticket invoice", extracted_amount=450.0, has_seal_or_signature=True,
-                document_date="2026-12-04", satisfies_requirements=["Travel ticket / booking invoice"])
+def test_a_lodging_bill_needs_payment_proof_even_if_sealed_and_small(rules) -> None:
+    """Cash vouchers exempt a sealed invoice <= INR 5,000 from payment proof;
+    TADA 6b does not. Lodging is where that still bites - the check points
+    leave it asking for the hotel invoice and the payment both."""
+    line = _pick(_public(rules, lodging="4500", halt=True), "Lodging")
+    bill = _att("hotel.pdf", document_type="Hotel invoice", extracted_amount=4500.0, has_seal_or_signature=True,
+                document_date="2026-12-04", satisfies_requirements=["Hotel invoice"])
     report = validate_voucher_line(line, _evidence(bill), rules, historical_claims=[])
     assert report.supporting_doc_verification.status == "FAIL"
     assert any("payment proof" in i.lower() for i in report.supporting_doc_verification.issues)
+
+
+def test_a_bus_ticket_alone_now_settles_the_fare(rules) -> None:
+    """Check point 7: a bus or train journey, as approved, is settled by the
+    ticket or by UPI. TADA 6b asks for payment proof in all cases and the
+    check point names the ticket on its own, so the ticket is enough."""
+    line = _public(rules, vehicle="Bus", fare="450")[0]
+    bill = _att("ticket.pdf", document_type="Bus ticket invoice", extracted_amount=450.0, has_seal_or_signature=True,
+                document_date="2026-12-04", satisfies_requirements=["Ticket"])
+    report = validate_voucher_line(line, _evidence(bill), rules, historical_claims=[])
+    assert report.supporting_doc_verification.status == "PASS", report.supporting_doc_verification
 
 
 def test_claim_after_seven_days_fails_check_e(rules) -> None:
@@ -721,3 +740,122 @@ def test_a_personal_vehicle_inside_jaipur_still_follows_the_normal_rules(rules) 
     line = next(l for l in lines if l.expense_subgroup.startswith("Personal Vehicle"))
     report = validate_voucher_line(line, _evidence(), rules, [], voucher_line_count=len(lines))
     assert report.supporting_doc_verification.status != "PASS"
+
+
+# ------------------------------------------------- tour voucher check points
+#
+# The check points sit on top of the TA/DA policy and mostly widen it: they say
+# what a claim can be approved "on the basis of" where the policy named one
+# document. Each test below names the check point it stands for, because the
+# wording of these is the only record of why a tour line is treated the way it
+# is - several of them contradict the policy text they amend.
+
+
+def _req(rules, subgroup):
+    from modules.master_rules import normalize_label
+    return rules.supporting_requirements[(normalize_label("Tour Expense"), normalize_label(subgroup))]
+
+
+def test_cp1_food_on_a_company_vehicle_tour_takes_a_cash_voucher(rules) -> None:
+    """1: company vehicle used, food claimed under tour expenses - approved on
+    a cash voucher, amount calculated day wise."""
+    req = _req(rules, "Food Expenses")
+    assert req.any_one_of and "Cash voucher" in req.required_document_type
+    assert not req.payment_proof_required, "a cash voucher cannot also carry a payment proof"
+
+    line = _pick(_public(rules, food="300"), "Food")
+    voucher = _att("cv.pdf", document_type="Cash Voucher", extracted_amount=300.0,
+                   has_self_declaration_details=True, document_date="2026-12-04",
+                   satisfies_requirements=["Cash voucher"])
+    report = validate_voucher_line(line, _evidence(voucher), rules, historical_claims=[])
+    assert report.supporting_doc_verification.status == "PASS", report.supporting_doc_verification
+
+
+def test_cp2_and_cp12_daily_allowance_needs_no_supporting_document(rules) -> None:
+    """12: where the voucher is filled under personal vehicle and the employee
+    claims DA, DA is approved with no supporting. 2: several days of food
+    claimed inside DA are covered by one cash voucher for those days."""
+    req = _req(rules, "Daily Allowance")
+    assert not req.mandatory and not req.bill_required and not req.payment_proof_required
+    assert not req.any_one_of
+    assert "check point 12" in req.additional_instructions.lower()
+
+    line = _pick(_public_multiday(rules, da="400"), "Daily")
+    report = validate_voucher_line(line, _evidence(), rules, historical_claims=[])
+    assert report.supporting_doc_verification.status == "PASS", report.supporting_doc_verification
+
+
+def test_cp3_and_cp4_an_auto_or_online_cab_is_capped_at_500(rules) -> None:
+    """3: cab or bike booked online, up to Rs 500. 4: auto to site, as
+    approved, up to Rs 500."""
+    assert rules.tada.s("online_cab_max") == 500.0
+    assert rules.tada.s("site_auto_max") == 500.0
+    assert _tada(_pick(_public(rules, auto="650"), "Local Auto"), rules).status == "FAIL"
+    assert _tada(_pick(_public(rules, auto="500"), "Local Auto"), rules).status == "PASS"
+
+
+def test_cp5_autos_under_the_ride_limit_can_still_break_the_monthly_one(rules) -> None:
+    """5: auto charged monthly is approved up to Rs 1,000 for the month. Three
+    Rs 400 rides are each within the per-ride limit and Rs 1,200 for the
+    month, which is the case a per-ride check cannot catch."""
+    assert rules.tada.s("monthly_auto_max") == 1000.0
+    rows = [dict(date=f"0{d}-Dec-2026", city="B", frm="Lucknow", to="Kanpur", st="08:00 AM",
+                 et="09:00 PM", halt=(d < 6), vehicle="Bus", auto="400") for d in (4, 5, 6)]
+    lines = _lines(_detail_html(vtype="Public Vehicle", designation="Executive", rows=rows), rules)
+    autos = [l for l in lines if l.expense_subgroup.startswith("Local Auto")]
+    assert len(autos) == 3
+    res = _tada(autos[0], rules)
+    assert res.status == "FAIL"
+    assert any("monthly" in i.lower() for i in res.issues), res.issues
+
+
+def test_cp6_and_cp9_per_km_rates_are_the_policy_rates(rules) -> None:
+    """6: personal bike Rs 3.35 per km. 9: personal car Rs 10 per km."""
+    assert rules.tada.s("two_wheeler_rate_per_km") == 3.35
+    assert rules.tada.s("four_wheeler_rate_per_km") == 10.0
+
+
+def test_cp7_a_ticket_or_upi_settles_a_fare_but_something_is_needed(rules) -> None:
+    """7: bus or train, as approved, on the ticket or UPI. Either one - but the
+    choice is which document, not whether to attach one."""
+    req = _req(rules, "Public Transport Fare")
+    assert req.required_document_type == "Ticket / UPI" and req.any_one_of
+
+    line = _public(rules, vehicle="Bus", fare="450")[0]
+    report = validate_voucher_line(line, _evidence(), rules, historical_claims=[])
+    assert report.supporting_doc_verification.status == "FAIL"
+
+
+def test_cp8_other_expenses_take_a_toll_statement_or_upi(rules) -> None:
+    """8: other expenses during a tour, on a toll statement or UPI."""
+    req = _req(rules, "Other Expenses")
+    assert req.required_document_type == "Toll statement / UPI" and req.any_one_of
+
+
+def test_cp10_an_invoice_and_upi_of_the_same_amount_are_one_payment(rules) -> None:
+    """10: where an invoice and a UPI show the same amount they are the same
+    payment and are not summed; where they differ, both are counted."""
+    line = _pick(_public(rules, food="400"), "Food")
+    bill = _att("b.pdf", document_type="Tax Invoice", merchant_name="Alpha Dhaba", extracted_amount=400.0,
+                document_date="2026-12-04", satisfies_requirements=["Food bill"])
+    upi = _att("u.jpg", document_type="UPI Payment Screenshot", merchant_name="Alpha Dhaba", payment_method="UPI",
+               transaction_reference="UTR1", extracted_amount=400.0, document_date="2026-12-04",
+               satisfies_requirements=["Payment Proof"])
+    report = validate_voucher_line(line, _evidence(bill, upi), rules, historical_claims=[])
+    assert report.amount_verification.status == "PASS", report.amount_verification
+
+    # Different amounts are two payments and add up: a Rs 400 bill and a Rs 150
+    # UPI settle a Rs 550 claim. Deduplicating those would leave Rs 400 against
+    # Rs 550 and report a mismatch that is not there.
+    line2 = _pick(_public(rules, food="550"), "Food")
+    other = _att("u2.jpg", document_type="UPI Payment Screenshot", merchant_name="Beta Cafe", payment_method="UPI",
+                 transaction_reference="UTR2", extracted_amount=150.0, document_date="2026-12-04",
+                 satisfies_requirements=["Payment Proof"])
+    report2 = validate_voucher_line(line2, _evidence(bill, other), rules, historical_claims=[])
+    assert report2.amount_verification.status == "PASS", report2.amount_verification
+
+
+def test_cp11_a_company_vehicle_runs_on_a_petrol_slip_or_upi(rules) -> None:
+    """11: travelling on a company vehicle is approved on a petrol slip or UPI."""
+    req = _req(rules, "Company / Rental Vehicle")
+    assert req.required_document_type == "Petrol slip / UPI" and req.any_one_of
