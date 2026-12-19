@@ -170,7 +170,7 @@ def _exception_that_covers(
     for exc in parse_exceptions(getattr(req, "additional_instructions", "") or ""):
         if not exc.applies_to_amount(amount):
             continue
-        if exc.accepts & (present - {missing}):
+        if exc.satisfied_by(present, missing):
             return exc
     return None
 
@@ -790,6 +790,21 @@ def validate_voucher_line(
                 has_payment_proof = True
 
         if any_readable_ai:
+            # Three heads name no document in the requirement column and put
+            # them all under the exception instead. For those the exception is
+            # the requirement, so it has to be met rather than merely
+            # consulted when something else is missing.
+            if mandatory and req is not None and not (req.required_document_type or "").strip():
+                from modules.master_rules import parse_exceptions
+
+                only_rule = parse_exceptions(getattr(req, "additional_instructions", "") or "")
+                applicable = [e for e in only_rule if e.applies_to_amount(line.amount_including_tax)]
+                if applicable and not any(e.satisfied_by(present_kinds) for e in applicable):
+                    doc_issues.append(
+                        f"The expense master asks for {applicable[0].text} - not found among the "
+                        f"supporting documents."
+                    )
+
             if bill_required and not has_bill and not has_self_decl_le_500:
                 bill_exc = None if no_exemptions else _exception_that_covers(
                     req, line.amount_including_tax, present_kinds, "invoice")

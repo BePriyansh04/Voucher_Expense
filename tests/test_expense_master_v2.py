@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import zipfile
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from modules.master_rules import (
     ANNEXURE_1_RULES,
     POLICY_VERSION,
     create_master_rules_workbook,
+    SupportingRequirement,
     load_expense_rules,
     normalize_label,
     workbook_policy_version,
@@ -67,13 +69,29 @@ def test_the_heads_accounts_added_are_present() -> None:
         assert (normalize_label(group), normalize_label(sub)) in keys, f"{group} / {sub} is missing"
 
 
-def test_a_head_with_no_document_listed_is_not_mandatory() -> None:
-    """Three heads list no supporting document at all. Demanding one would
-    disapprove every such voucher for a requirement nobody wrote down; the
-    honest answer is to leave it to a reviewer."""
-    for group, sub, doc, mandatory, *_ in ANNEXURE_1_RULES:
-        if not doc:
+def test_a_head_that_names_nothing_anywhere_is_not_mandatory() -> None:
+    """A head with neither a document nor an exception asks for nothing that
+    can be checked. Demanding something would disapprove every such voucher
+    for a requirement nobody wrote down; the honest answer is a reviewer.
+
+    A head with no document but an exception that names them is a different
+    case: the exception IS the requirement there, and it is enforced."""
+    for group, sub, doc, mandatory, _p, _b, instructions in ANNEXURE_1_RULES:
+        if not doc and not instructions.strip():
             assert mandatory is False, f"{group} / {sub} demands a document it does not name"
+
+
+def test_a_head_whose_only_requirement_is_its_exception_still_has_one() -> None:
+    """Legal expenses names no document in the requirement column and puts it
+    under the exception instead. Read as "no document named" the head would
+    ask for nothing at all."""
+    from modules.master_rules import parse_exceptions
+
+    rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Legal expenses")
+    assert not rule[2], "the requirement column is empty for this head"
+    assert rule[3] is True, "so the exception has to carry the requirement"
+    exceptions = parse_exceptions(rule[6])
+    assert exceptions and exceptions[0].requires, rule[6]
 
 
 def test_the_exception_wording_survives_into_the_rules() -> None:
@@ -440,12 +458,26 @@ def test_payment_proof_was_renamed_to_upi_without_losing_the_check() -> None:
     """The master now writes UPI where it used to write Payment Proof. That is
     a change of wording, not of policy: the same heads must still require proof
     of payment, or 49 heads would quietly stop asking for any."""
+    # 38, not the 49 counted before the sheet was restructured. The drop is a
+    # fix, not a loss: the old reading ran its search over the exception text
+    # as well, so a head whose exception merely mentioned UPI was made to
+    # demand a payment proof up front that the requirement column never asked
+    # for - Water Expense ("Invoice"), Tyre Replace ("Policy copy"), Courier
+    # ("Invoice with Company Name") and eight others. The exception still
+    # applies where it is meant to; it no longer creates the requirement it
+    # exists to relax.
     requiring = [(g, s) for g, s, d, m, p, b, i in ANNEXURE_1_RULES if p]
-    assert len(requiring) == 49, f"{len(requiring)} heads require payment proof, expected 49"
+    assert len(requiring) == 38, f"{len(requiring)} heads require payment proof, expected 38"
+    for group, sub in requiring:
+        rule = next(r for r in ANNEXURE_1_RULES if (r[0], r[1]) == (group, sub))
+        assert re.search(r"\bupi\b|payment", rule[2], re.I), \
+            f"{group} / {sub} requires payment proof but its documents do not name one"
 
-    import re
+    # Searched over the requirement column alone. Searching the exception text
+    # too is what produced the 49: an exception that says a UPI will do INSTEAD
+    # of the invoice is not the head asking for a UPI.
     names_upi = [(g, s, pay) for g, s, doc, m, pay, b, instr in ANNEXURE_1_RULES
-                 if re.search(r"\bupi\b", f"{doc} {instr}", re.I)]
+                 if re.search(r"\bupi\b", doc, re.I)]
     assert names_upi, "no head names UPI; the rename was not picked up"
     assert [(g, s) for g, s, pay in names_upi if not pay] == [], \
         "a head names UPI but is not marked as requiring payment proof"
@@ -564,10 +596,13 @@ def test_an_amount_condition_on_an_exception_is_honoured(tmp_path: Path) -> None
 #: than the reader: one trails off mid-sentence, the other is a stray joining
 #: word. Listed by name so that a NEW unreadable exception still fails below
 #: instead of being quietly ignored.
-EXCEPTIONS_THAT_NAME_NO_DOCUMENT = {
-    ("PMC Expense", "Legal expenses"),
-    ("FHTC connection expenses", "FHTC connection expensees"),
-}
+#: The restructured sheet fixed PMC Expense / Legal expenses, whose sentence
+#: used to trail off at "Suppoting required for Approval -" and now carries
+#: its documents, and dropped the stray "OR" under FHTC connection expenses.
+#: Nothing is left here, which is the point: the set is kept so a future sheet
+#: with an unreadable exception has somewhere to be recorded deliberately
+#: rather than being skipped in silence.
+EXCEPTIONS_THAT_NAME_NO_DOCUMENT: set[tuple[str, str]] = set()
 
 
 def test_every_exception_in_the_master_parses_into_a_rule() -> None:
@@ -587,10 +622,69 @@ def test_every_exception_in_the_master_parses_into_a_rule() -> None:
 
 
 def test_the_known_empty_exceptions_are_still_the_only_empty_ones() -> None:
-    """The flip side: if Accounts fills one of those two in, this fails and the
-    name comes off the list rather than the new wording being skipped."""
+    """The flip side: if Accounts fills one in, this fails and the name comes
+    off the list rather than the new wording being skipped."""
     from modules.master_rules import parse_exceptions
 
     for group, sub in EXCEPTIONS_THAT_NAME_NO_DOCUMENT:
         rule = next(r for r in ANNEXURE_1_RULES if r[0] == group and r[1] == sub)
         assert not parse_exceptions(rule[6]), f"{group} / {sub} now names a document"
+
+
+# -------------------------------- how the restructured sheet is to be read
+
+
+def test_a_bullet_is_a_thing_required_and_a_slash_is_a_choice() -> None:
+    """Water Expense reads "| Cash payment voucher/UPI | GPS photo": a payment
+    AND a photo, the payment satisfied either way. Flattened into one list it
+    would approve a claim that brought only the photo, which is the opposite
+    of what the sheet says."""
+    from modules.master_rules import parse_exceptions
+
+    rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Water Expense")
+    exc = parse_exceptions(rule[6])[0]
+    assert [sorted(group) for group in exc.requires] == [["cash_voucher", "upi"], ["gps_photo"]]
+
+    assert exc.satisfied_by({"cash_voucher", "gps_photo"})
+    assert exc.satisfied_by({"upi", "gps_photo"})
+    assert not exc.satisfied_by({"gps_photo"}), "a photo alone is not the exception"
+    assert not exc.satisfied_by({"cash_voucher"}), "a voucher alone is not the exception"
+
+
+def test_the_document_an_exception_excuses_cannot_satisfy_it() -> None:
+    """The sheet names the missing document in the condition - "If invoice are
+    not available ... | Invoice". Counting that mention would let the exception
+    be met by the very thing it exists to excuse."""
+    from modules.master_rules import parse_exceptions
+
+    rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Tools & Equipment")
+    exc = parse_exceptions(rule[6])[0]
+    assert not exc.satisfied_by({"upi"}, missing="upi")
+
+
+def test_every_exception_still_names_at_least_one_document() -> None:
+    """The restructured sheet puts the exception's documents in bullets, so a
+    sentence that parses to nothing now means a blank cell rather than
+    wording the reader cannot follow."""
+    from modules.master_rules import parse_exceptions
+
+    for group, sub, doc, m, pay, bill, instructions in ANNEXURE_1_RULES:
+        if instructions.strip():
+            assert parse_exceptions(instructions), f"{group} / {sub}: {instructions[:70]}"
+
+
+def test_a_documents_own_details_are_not_asked_for_as_documents() -> None:
+    """"Cash Voucher with full details - Name, Sign, Contact No." is one
+    document and a list of what it must show. Split on every comma it becomes
+    four, and a live run asked a reviewer for a document called "Contact No."."""
+    from modules.master_rules import requirement_components
+
+    rule = next(r for r in ANNEXURE_1_RULES if r[1] == "Wages & labour hiring charge")
+    req = SupportingRequirement(
+        expense_group=rule[0], expense_subgroup=rule[1], required_document_type=rule[2],
+        mandatory=rule[3], payment_proof_required=rule[4], bill_required=rule[5],
+        additional_instructions=rule[6])
+    for component in requirement_components(req, 5000):
+        assert re.search(r"upi|invoice|bill|voucher|photo|copy|slip|approval|book|form|memo|"
+                         r"challan|ticket|statement|details|receipt|fastag", component, re.I), \
+            f"{component!r} is a detail of a document, not a document"
