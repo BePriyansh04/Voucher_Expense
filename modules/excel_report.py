@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from database.database import VoucherDatabase
+from modules.voucher_validator import document_amount_for_display
 
 import openpyxl
 from openpyxl.formatting.rule import CellIsRule
@@ -462,7 +463,13 @@ def build_report_rows_from_db(
                 "Extracted Document Date": _join_unique([g.get("document_date") for g in g_list]),
                 "Extracted Transaction Date": _join_unique([g.get("transaction_date") for g in g_list]),
                 "Extracted Transaction Reference": _join_unique([g.get("transaction_reference") for g in g_list]),
-                "Extracted Amount": _sum_optional([g.get("extracted_amount") for g in g_list]),
+                # Not a running total: an invoice, its UPI screenshot and the
+                # cash voucher signed for it are one expense shown three ways.
+                "Extracted Amount": document_amount_for_display(
+                    [g.get("extracted_amount") for g in g_list if g.get("extracted_amount") is not None],
+                    float(rd.get("amount_including_tax", 0.0) or 0.0),
+                    1.0,
+                ),
                 "Extracted Taxable Amount": _sum_optional([g.get("taxable_amount") for g in g_list]),
                 "Extracted GST Amount": _sum_optional([g.get("gst_amount") for g in g_list]),
                 "Extracted Payment Method": _join_unique([g.get("payment_method") for g in g_list]),

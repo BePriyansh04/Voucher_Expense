@@ -24,7 +24,7 @@ def _sample_line(**overrides) -> NormalizedVoucherLine:
         "voucher_no": "GPV/100/26-27",
         "employee_id": "1962",
         "employee_name": "Ajay Kumar Yadav",
-        "project_name": "O&M UPC SWSM Varanasi",
+        "project_name": "EPC UPC SWSM Varanasi",
         "voucher_date": "27-Nov-2026",
         "submission_date": "27-Nov-2026",
         "line_date": "26-Nov-2026",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import re
 from typing import Any
 
@@ -295,6 +295,70 @@ def _deduped_bill_and_pay_amounts(
     return deduped
 
 
+def document_amount_for_display(amounts: list[float], claimed: float, tol: float) -> float | None:
+    """One figure for the report's Extracted Amount, not a running total.
+
+    An invoice, its UPI screenshot and the cash voucher signed for it are three
+    documents proving ONE expense, and they all carry the same amount. Added
+    up, a claim of INR 5,100 was reported as INR 15,300 and read as a mismatch
+    by anyone scanning the column.
+
+    Equal amounts are collapsed to one - unless collapsing moves the total
+    further from what the ERP claims, which is what two genuinely separate
+    bills of the same amount look like. The attachment sheet still lists every
+    document and its own amount.
+    """
+    nums = [float(a) for a in amounts if a is not None]
+    if not nums:
+        return None
+    collapsed: list[float] = []
+    for a in nums:
+        if not any(abs(a - c) <= tol for c in collapsed):
+            collapsed.append(a)
+    raw_total, collapsed_total = round(sum(nums), 2), round(sum(collapsed), 2)
+    if abs(raw_total - claimed) < abs(collapsed_total - claimed):
+        return raw_total
+    return collapsed_total
+
+
+#: Dates written into a filename by the camera or by WhatsApp - "IMG-20261216",
+#: "WhatsApp Image 2026-12-19 at 8.51.28 AM". Machine-written, so they do not
+#: suffer the misreadings a handwritten date does.
+_FILENAME_DATE = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])")
+
+
+def _filename_date(filename: str) -> date | None:
+    m = _FILENAME_DATE.search(filename or "")
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _year_misread(read: date, voucher: date, window: int) -> date | None:
+    """The same day and month in a year that would put the document in range.
+
+    A handwritten "19 Dec 2026" whose 6 is closed at the top reads as 2020, and
+    the voucher was disapproved for a document 2,194 days old. The day and the
+    month are right; only the year is wrong, and no other year is plausible -
+    so if moving the date to the voucher's year (or the one before it, for a
+    tour that crosses new year) lands it inside the window, the year is the
+    digit that was misread.
+    """
+    for year in (voucher.year, voucher.year - 1):
+        if year == read.year:
+            continue
+        try:
+            shifted = read.replace(year=year)
+        except ValueError:          # 29 February in a non-leap year
+            continue
+        if -1 <= (voucher - shifted).days <= window:
+            return shifted
+    return None
+
+
 def _subset_sum_matches(amounts: list[float], target: float, tol: float) -> bool:
     """Return True if any non-empty subset of amounts sums to target within tol."""
     if not amounts or len(amounts) > 15:
@@ -489,15 +553,37 @@ def validate_voucher_line(
             if d_parsed:
                 doc_dates_found = True
                 if v_date:
-                    diff = (v_date - d_parsed).days
+                    v_day = v_date.date() if isinstance(v_date, datetime) else v_date
+                    d_day = d_parsed.date() if isinstance(d_parsed, datetime) else d_parsed
+                    diff = (v_day - d_day).days
                     if diff < -1:
                         date_issues.append(
                             f"Document '{att.original_filename}' date ({d_str}) is after voucher date ({line.voucher_date})."
                         )
                     elif diff > rules.allowed_date_diff_days:
-                        date_issues.append(
-                            f"Document '{att.original_filename}' date ({d_str}) is {diff} days older than voucher date (max {rules.allowed_date_diff_days} days)."
-                        )
+                        # Before failing a claim on its date, ask whether the
+                        # date was read right. A handwritten year is the digit
+                        # that gets misread, and the camera wrote the real one
+                        # into the filename.
+                        shifted = _year_misread(d_day, v_day, rules.allowed_date_diff_days)
+                        from_name = _filename_date(att.original_filename)
+                        if shifted is not None and from_name == shifted:
+                            date_uncertainties.append(
+                                f"Document '{att.original_filename}' reads as {d_str}, which would be "
+                                f"{diff} days old, but the file was created on {shifted:%Y-%m-%d} and the "
+                                "day and month match - the year looks misread, most likely handwritten. "
+                                "Treated as in date."
+                            )
+                        elif shifted is not None:
+                            date_uncertainties.append(
+                                f"Document '{att.original_filename}' date ({d_str}) is {diff} days older than "
+                                f"the voucher date, but the same day and month in {shifted.year} would be in "
+                                "date. A handwritten year may have been misread; a reviewer has to look."
+                            )
+                        else:
+                            date_issues.append(
+                                f"Document '{att.original_filename}' date ({d_str}) is {diff} days older than voucher date (max {rules.allowed_date_diff_days} days)."
+                            )
 
     if evidence.attachments and not doc_dates_found and any(
         att.gemini_status in {"SUCCESS", "CACHED"} for att in evidence.attachments
@@ -602,9 +688,13 @@ def validate_voucher_line(
             matches_sum_bills = bool(bill_amounts) and abs(sum(bill_amounts) - claimed_amt) <= tol
             matches_sum_pays = bool(pay_amounts) and abs(sum(pay_amounts) - claimed_amt) <= tol
             matches_sum_deduped = abs(sum(deduped_amounts) - claimed_amt) <= tol
+            # A claim may be paid in pieces - 3,000 by UPI and 2,000 by cash
+            # voucher against a 5,000 claim - so a subset of one side adding up
+            # to the claim settles the amount.
             matches_subset = (
                 (voucher_line_count > 1 and _subset_sum_matches(deduped_amounts, claimed_amt, tol))
                 or (bool(bill_amounts) and _subset_sum_matches(bill_amounts, claimed_amt, tol))
+                or (bool(pay_amounts) and _subset_sum_matches(pay_amounts, claimed_amt, tol))
             )
             matches_voucher_total = voucher_line_count > 1 and (
                 any(abs(a - line.voucher_total_amount) <= tol for a in extracted_amounts)
@@ -646,6 +736,7 @@ def validate_voucher_line(
     # demanded is that something readable is attached.
     any_one_of = bool(getattr(req, "any_one_of", False))
 
+
     # iERP's Voucher Category decides whether a tour claim is supposed to carry
     # documents at all. DPMS and O&M vouchers are raised from system data and
     # paid on distance, and a Manual voucher for travel inside Jaipur has no
@@ -664,6 +755,27 @@ def validate_voucher_line(
             f"{line.expense_group} / {line.expense_subgroup}, so what this claim needs "
             "could not be checked."
         )
+
+    # Accounts' rule on how many proofs a cash claim needs, by size. At or
+    # under the cash limit any ONE of a UPI, a cash voucher, an invoice or a
+    # bill settles it; above the limit the claim needs BOTH a payment and a
+    # bill, however the employee splits the amount between them. It applies to
+    # cash payment vouchers; tour claims are governed by TADA, and a head the
+    # master does not list is still not checked against an invented rule.
+    size_rule = (
+        line.voucher_kind != "Tour Expense"
+        and not no_exemptions
+        and not head_unlisted
+        and mandatory
+    )
+    small_claim = size_rule and line.amount_including_tax <= rules.max_cash_payment
+    large_claim = size_rule and line.amount_including_tax > rules.max_cash_payment
+    if small_claim:
+        # Either side will do, so neither is demanded on its own.
+        bill_required = pay_required = False
+        any_one_of = True
+    elif large_claim:
+        bill_required = pay_required = True
 
     doc_waiver = ""
     if line.voucher_kind == "Tour Expense":
@@ -853,9 +965,61 @@ def validate_voucher_line(
             # names. Something readable is attached but none of them is, so
             # the claim rests on nothing the policy accepts.
             if any_one_of and not (has_bill or has_payment_proof or has_self_decl_le_500):
+                if small_claim:
+                    # A cash voucher signed by the project manager is one of
+                    # the four, and it is neither a bill nor a payment proof -
+                    # so the question is which kinds are here, not which of
+                    # the two deterministic flags happened to be set.
+                    if not (present_kinds & {"invoice", "upi", "cash_voucher"}):
+                        doc_issues.append(
+                            f"Nothing among the supporting documents settles this INR "
+                            f"{line.amount_including_tax:,.2f} claim: at or under INR "
+                            f"{rules.max_cash_payment:,.0f} any one of a UPI, a cash voucher, an "
+                            "invoice or a bill would do, and none is attached."
+                        )
+                else:
+                    doc_issues.append(
+                        f"Nothing among the supporting documents settles this {line.expense_subgroup.lower()} claim "
+                        f"(TA/DA Policy: {req.required_document_type if req else 'see policy'} - any one of these)."
+                    )
+
+            # Above the cash limit both halves are required, and each has to
+            # account for the whole claim. How the employee splits the payment
+            # across UPI screenshots or cash vouchers is their business - two
+            # UPIs of 3,000 and 2,000 settle a 5,000 claim - but a 5,000
+            # payment still needs 5,000 of bills behind it.
+            # Likewise above the limit: a signed cash voucher is the bill
+            # half for a spend that has no invoice to give.
+            if large_claim and not has_bill and "cash_voucher" in present_kinds:
+                has_bill = True
+            if large_claim and has_bill and has_payment_proof:
+                tol = rules.rounding_tolerance
+                for side, amounts in (("bill", bill_amounts), ("payment proof", pay_amounts)):
+                    if not amounts:
+                        continue
+                    covered = sum(amounts)
+                    if (
+                        covered < claimed_amt - tol
+                        and not any(abs(a - claimed_amt) <= tol for a in amounts)
+                        and not _subset_sum_matches(amounts, claimed_amt, tol)
+                    ):
+                        doc_issues.append(
+                            f"The {side}(s) attached account for INR {covered:,.2f} of the INR "
+                            f"{claimed_amt:,.2f} claimed. Above INR {rules.max_cash_payment:,.0f} the "
+                            "whole amount needs both a payment proof and a bill behind it."
+                        )
+
+            # O&M projects are paid against work done on site, so the photo is
+            # what ties the spend to the site. It is asked for on every head
+            # there, not only the ones whose master row happens to name it.
+            if (
+                line.voucher_kind != "Tour Expense"
+                and re.match(r"\s*o\s*&?\s*m\b", line.project_name or "", re.I)
+                and "gps_photo" not in present_kinds
+            ):
                 doc_issues.append(
-                    f"Nothing among the supporting documents settles this {line.expense_subgroup.lower()} claim "
-                    f"(TA/DA Policy: {req.required_document_type if req else 'see policy'} - any one of these)."
+                    f"No GPS photo attached. Project '{line.project_name}' is an O&M project, "
+                    "where a GPS photo is required on every claim."
                 )
 
             if not merchant_identified:
