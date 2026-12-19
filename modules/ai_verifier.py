@@ -117,7 +117,14 @@ def build_voucher_context(lines: list[Any], rules: Any) -> str:
         if comps:
             out.append("  REQUIRED SUPPORTING DOCUMENTS: " + " | ".join(f'"{c}"' for c in comps))
         if req is not None and req.additional_instructions:
-            out.append(f"  Policy note: {req.additional_instructions}")
+            # The exception is not background reading: it says what may be
+            # approved when the main document is not there, and a model that
+            # treats it as a note still reports the main document missing.
+            out.append(f"  Policy note (EXCEPTIONS APPLY): {req.additional_instructions}")
+            out.append(
+                "  If an exception above covers what is attached, treat the requirement as met and do not "
+                "report the document it excuses as missing."
+            )
     return "\n".join(out)
 
 

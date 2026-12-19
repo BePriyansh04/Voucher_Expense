@@ -277,6 +277,102 @@ ANNEXURE_2_TEAM_MATRIX: list[tuple[str, str, str]] = [
 ]
 
 
+# --------------------------------------------------------------------------
+# The exception wording in the master's last column
+# --------------------------------------------------------------------------
+# Every head that has one reads the same way: "If <document> are not available
+# than approval on the basis of <a> / <b> / <c>". Read as prose it is only a
+# note for a human; read as a rule it is what decides the voucher, because a
+# claim that fails the primary requirement can still be approved on one of the
+# substitutes. Several carry a money condition - "amount not more than Rs
+# 2000", "Voucher Amount <2000" - which has to hold before the substitutes do.
+
+#: Document kinds the exceptions name, and how they are written in the sheet.
+DOCUMENT_KINDS: list[tuple[str, str]] = [
+    ("cash_voucher", r"cash (?:payment )?voucher|cash memo"),
+    ("gps_photo", r"gps\s*(?:photo)?"),
+    ("upi", r"\bupi\b|payment proof|payment slip|payment screenshot"),
+    ("invoice", r"\binvoice\b|bill copy|cash bill|\bbill\b"),
+    ("challan", r"delivery challan|\bchallan\b|e-?way bill|\blr copy\b"),
+    ("approval", r"hod (?:mail )?approval|mail approval|approval from|pre-?approval|it department approval"),
+    ("excel_sheet", r"excel sheet"),
+    ("courier_slip", r"courier slip"),
+    ("ticket", r"\bticket\b"),
+    ("agreement", r"\bagreement\b"),
+    ("policy_copy", r"policy copy"),
+    ("statement", r"statement of fastag|fastag|\bstatement\b"),
+]
+
+_AMOUNT = r"(?:rs\.?\s*)?([\d,]+(?:\.\d+)?)"
+
+
+@dataclass(frozen=True)
+class MasterException:
+    """One "Exception - ..." sentence from the master, read as a rule."""
+
+    text: str
+    accepts: frozenset[str]
+    max_amount: float | None = None
+    min_amount: float | None = None
+
+    def applies_to_amount(self, amount: float) -> bool:
+        if self.max_amount is not None and amount > self.max_amount:
+            return False
+        if self.min_amount is not None and amount < self.min_amount:
+            return False
+        return True
+
+
+def _money(raw: str) -> float | None:
+    try:
+        return float(raw.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def parse_exceptions(instructions: str) -> list[MasterException]:
+    """Split the master's exception column into rules.
+
+    Each sentence names the documents a reviewer may approve on instead. The
+    documents are collected from the whole sentence rather than only the part
+    after "basis of": the sheet writes the list in several shapes ("attach X
+    and Y", "basis of X / Y", a bare "X / Y / Z" tail) and the one thing they
+    share is that every document named in an exception is one that settles it.
+    """
+    text = (instructions or "").strip()
+    if not text:
+        return []
+
+    out: list[MasterException] = []
+    for sentence in re.split(r"(?=Exception)", text, flags=re.I):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        low = sentence.lower()
+
+        # "not more than Rs 2000", "amount <2000"
+        max_amount = None
+        m = re.search(r"(?:not more than|less than|below|under|upto|up to)\s*" + _AMOUNT, low)
+        if m is None:
+            m = re.search(r"<\s*" + _AMOUNT, low)
+        if m is not None:
+            max_amount = _money(m.group(1))
+
+        # "more than Rs 10000" - but not "UPI more than 60 percent", which is a
+        # share of the payment, not a limit on the claim.
+        min_amount = None
+        m = re.search(r"more than\s*" + _AMOUNT + r"(?!\s*(?:%|per ?cent))", low)
+        if m is not None and "not more than" not in low[max(0, m.start() - 4):m.end()]:
+            min_amount = _money(m.group(1))
+
+        accepts = {kind for kind, pattern in DOCUMENT_KINDS if re.search(pattern, low, re.I)}
+        if not accepts:
+            continue
+        out.append(MasterException(text=sentence, accepts=frozenset(accepts),
+                                   max_amount=max_amount, min_amount=min_amount))
+    return out
+
+
 @dataclass
 class SupportingRequirement:
     expense_group: str

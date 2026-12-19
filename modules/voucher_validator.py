@@ -99,9 +99,80 @@ def _is_payment_proof_doc(att: AnalyzedAttachment) -> bool:
     ref = (g.get("transaction_reference") or "").strip()
     if any(tok in dt for tok in ("upi", "payment", "bank", "fastag")):
         return True
-    if pm in {"upi", "bank transfer", "neft", "rtgs", "imps", "card", "credit card", "debit card"} and ref:
-        return True
+    if pm in {"upi", "bank transfer", "neft", "rtgs", "imps", "card", "credit card", "debit card"}:
+        # A reference number is the usual proof, but a payment receipt that
+        # states the method and that the payment succeeded is one too. A
+        # telecom bill receipt showing a successful UPI payment was being
+        # reported as a missing payment proof because no UTR could be read
+        # off it.
+        if ref or (g.get("payment_status") or "").lower() in {"successful", "success", "paid", "completed"}:
+            return True
     return False
+
+
+def _document_kinds(att: AnalyzedAttachment) -> set[str]:
+    """Which of the master's document kinds this one attachment is.
+
+    Read from what Gemini says the document is, plus the requirements it says
+    the document meets - a reader that ticks "UPI" has seen a payment, whether
+    or not it could also find a transaction reference.
+    """
+    g = att.gemini_data or {}
+    dt = (g.get("document_type") or "").lower()
+    # "Invoice & UPI" is one tick naming two documents. Split it, or a bill
+    # that ticks the pair counts as the payment half as well.
+    parts = [normalize_label(part)
+             for c in (g.get("satisfies_requirements") or [])
+             for part in re.split(r"&|\+|,", str(c))]
+    single = " ".join(part for part in parts if part)
+    hay = f"{dt} {single}"
+    kinds: set[str] = set()
+
+    if _is_bill_or_invoice_doc(dt) or re.search(r"invoice|\bbill\b|receipt|cash memo", hay):
+        kinds.add("invoice")
+    if _is_payment_proof_doc(att) or re.search(r"\bupi\b|payment proof|payment screenshot", hay):
+        kinds.add("upi")
+    if _is_self_declaration_doc(att) or re.search(r"cash voucher|cash memo|self declaration", hay):
+        kinds.add("cash_voucher")
+    if g.get("has_gps_overlay") or "gps" in hay:
+        kinds.add("gps_photo")
+    if re.search(r"challan|e-?way|\blr\b", hay):
+        kinds.add("challan")
+    if re.search(r"approval|approved by", hay):
+        kinds.add("approval")
+    if re.search(r"excel|spread ?sheet", hay):
+        kinds.add("excel_sheet")
+    if "courier" in hay:
+        kinds.add("courier_slip")
+    if "ticket" in hay:
+        kinds.add("ticket")
+    if "agreement" in hay:
+        kinds.add("agreement")
+    if "policy" in hay:
+        kinds.add("policy_copy")
+    if re.search(r"fastag|statement|log ?book", hay):
+        kinds.add("statement")
+    return kinds
+
+
+def _exception_that_covers(
+    req: Any, amount: float, present: set[str], missing: str,
+) -> Any:
+    """The master exception, if any, that approves this claim without `missing`.
+
+    An exception only helps when something it names is actually attached. The
+    document the exception excuses may itself be in its list - the sheet
+    repeats it in the condition - but that one is missing by definition, so it
+    cannot be what satisfies the exception.
+    """
+    from modules.master_rules import parse_exceptions
+
+    for exc in parse_exceptions(getattr(req, "additional_instructions", "") or ""):
+        if not exc.applies_to_amount(amount):
+            continue
+        if exc.accepts & (present - {missing}):
+            return exc
+    return None
 
 
 def _is_self_declaration_doc(att: AnalyzedAttachment) -> bool:
@@ -561,6 +632,10 @@ def validate_voucher_line(
     # G. Supporting Document Verification
     doc_issues: list[str] = []
     doc_uncertainties: list[str] = []
+    # Exceptions that carried the claim. Notes never change the status; they
+    # are how the report shows which rule approved a voucher that would
+    # otherwise have failed for a missing document.
+    doc_notes: list[str] = []
     req = line_req
     mandatory = req.mandatory if req is not None else True
     bill_required = req.bill_required if req is not None else True
@@ -631,6 +706,7 @@ def validate_voucher_line(
             doc_uncertainties.append(f"Document processing issue: {err}")
 
         any_readable_ai = False
+        present_kinds: set[str] = set()
         has_bill = False
         has_payment_proof = False
         has_proper_sealed_invoice_le_5000 = False
@@ -700,6 +776,7 @@ def validate_voucher_line(
                 doc_uncertainties.append(f"{att.original_filename}: {note}")
             for comp in g.get("satisfies_requirements") or []:
                 satisfied_components.add(normalize_label(comp))
+            present_kinds |= _document_kinds(att)
             ai_read_ok += 1
 
         if no_exemptions and satisfied_components:
@@ -714,8 +791,14 @@ def validate_voucher_line(
 
         if any_readable_ai:
             if bill_required and not has_bill and not has_self_decl_le_500:
+                bill_exc = None if no_exemptions else _exception_that_covers(
+                    req, line.amount_including_tax, present_kinds, "invoice")
                 if has_payment_proof and not pay_required:
                     pass
+                elif bill_exc is not None:
+                    doc_notes.append(
+                        f"No invoice, but the expense master's exception covers it: \"{bill_exc.text}\""
+                    )
                 elif no_exemptions:
                     doc_issues.append(
                         f"No bill / ticket found for this {line.expense_subgroup.lower()} claim "
@@ -735,7 +818,16 @@ def validate_voucher_line(
                 # for it - always for bills, never for allowances like DA or per-km.
                 effective_pay_required = pay_required
 
-            if effective_pay_required and not has_payment_proof:
+            pay_exc = None if no_exemptions else _exception_that_covers(
+                req, line.amount_including_tax, present_kinds, "upi")
+            if effective_pay_required and not has_payment_proof and pay_exc is not None:
+                # The master says in as many words what to approve on when the
+                # payment proof is not there. Reporting it missing anyway is
+                # the agent overruling the rule it was given.
+                doc_notes.append(
+                    f"No payment proof, but the expense master's exception covers it: \"{pay_exc.text}\""
+                )
+            elif effective_pay_required and not has_payment_proof:
                 doc_issues.append(
                     "Missing payment proof: TA/DA Policy 6b makes payment proof mandatory for every tour bill."
                     if no_exemptions
@@ -798,13 +890,14 @@ def validate_voucher_line(
         # the policy never asked for.
         doc_check = CategoryCheck(
             status="PASS", issues=[], uncertainties=[],
-            notes=[doc_waiver, *doc_issues, *doc_uncertainties],
+            notes=[doc_waiver, *doc_notes, *doc_issues, *doc_uncertainties],
         )
     else:
         doc_check = CategoryCheck(
             status="FAIL" if doc_issues else ("SUSPECT" if doc_uncertainties else "PASS"),
             issues=doc_issues,
             uncertainties=doc_uncertainties,
+            notes=doc_notes,
         )
 
     # H. Duplicate Verification

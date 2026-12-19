@@ -468,3 +468,129 @@ def test_a_bank_transfer_still_counts_as_payment_though_the_master_says_upi() ->
                                          payment_method=method,
                                          transaction_reference="REF123")), method
     assert not _is_payment_proof_doc(att(document_type="tax invoice", payment_method=""))
+
+
+# ------------------------------------- the master's exceptions as decisions
+
+
+def test_an_internet_bill_receipt_is_not_disapproved_for_a_missing_upi(tmp_path: Path) -> None:
+    """Taken from a live voucher. A telecom receipt showing a successful UPI
+    payment, with no transaction reference printed on it, was reported as
+    "Missing mandatory digital payment proof / UPI screenshot" - and the
+    master's own exception for this head says the invoice is enough when UPI
+    is not there."""
+    from modules.ai_verifier import AnalyzedAttachment, VoucherEvidenceBundle
+    from modules.data_processor import NormalizedVoucherLine
+    from modules.decision_engine import decide_voucher_line
+    from modules.voucher_validator import validate_voucher_line
+
+    rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
+    line = NormalizedVoucherLine(
+        voucher_id="v1", line_no=1, voucher_no="GPV/1/26-27", employee_id="1000",
+        employee_name="Test Person", project_name="Test Project",
+        voucher_date="19-Dec-2026", submission_date="19-Dec-2026", line_date="14-Dec-2026",
+        expense_group="Telephone & Mobile Expenses", expense_subgroup="Internet bill",
+        amt_before_gst=1179.0, cgst_per=0, sgst_per=0, igst_per=0,
+        cgst_amt=0, sgst_amt=0, igst_amt=0,
+        amount_including_tax=1179.0, voucher_total_amount=1179.0,
+        payment_status="Pending / Unknown", erp_workflow_status="Open", remarks="",
+        supporting_doc_submitted="Yes", erp_updated_on="19-Dec-2026",
+    )
+    receipt = AnalyzedAttachment(
+        attachment_no="1", original_filename="payment_screenshot.jpg",
+        local_path=None, file_extension=".jpg", sha256_hash="h", is_supported=True,
+        is_readable=True, gemini_status="SUCCESS", gemini_model="m",
+        gemini_data={
+            "document_type": "Receipt", "merchant_name": "A Telecom Operator",
+            "bill_invoice_number": "INV-1", "document_date": "2026-12-14",
+            "extracted_amount": 1179.0, "payment_method": "UPI",
+            "payment_status": "Successful", "readability": "Clear",
+            "extraction_confidence": 1.0, "satisfies_requirements": ["UPI"],
+            "relevance_to_claim": "Relevant", "uncertainties": [],
+        },
+    )
+    report = validate_voucher_line(
+        line, VoucherEvidenceBundle(voucher_id="v1", voucher_no="GPV/1/26-27",
+                                    attachments=[receipt]), rules, [])
+    issues = report.supporting_doc_verification.issues
+    assert not any("payment proof" in i.lower() for i in issues), issues
+    assert decide_voucher_line(report).final_decision != "DISAPPROVE", report.supporting_doc_verification
+
+
+def test_an_exception_only_helps_when_what_it_names_is_attached(tmp_path: Path) -> None:
+    """The exception is a rule, not a blanket pardon: Internet Bill can be
+    approved on the invoice when UPI is missing, but a voucher with nothing
+    attached at all has neither."""
+    from modules.ai_verifier import VoucherEvidenceBundle
+    from modules.data_processor import NormalizedVoucherLine
+    from modules.voucher_validator import validate_voucher_line
+
+    rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
+    line = NormalizedVoucherLine(
+        voucher_id="v2", line_no=1, voucher_no="GPV/2/26-27", employee_id="1516",
+        employee_name="Test", project_name="P", voucher_date="19-Dec-2026",
+        submission_date="19-Dec-2026", line_date="19-Dec-2026",
+        expense_group="Telephone & Mobile Expense", expense_subgroup="Internet Bill",
+        amt_before_gst=1179.0, cgst_per=0, sgst_per=0, igst_per=0,
+        cgst_amt=0, sgst_amt=0, igst_amt=0,
+        amount_including_tax=1179.0, voucher_total_amount=1179.0,
+        payment_status="Paid", erp_workflow_status="Open", remarks="",
+        supporting_doc_submitted="No", erp_updated_on="19-Dec-2026",
+    )
+    report = validate_voucher_line(
+        line, VoucherEvidenceBundle(voucher_id="v2", voucher_no="GPV/2/26-27", attachments=[]),
+        rules, [])
+    assert report.supporting_doc_verification.status == "FAIL"
+
+
+def test_an_amount_condition_on_an_exception_is_honoured(tmp_path: Path) -> None:
+    """"Exception-1 If Invoice are not available than approval on the basis of
+    amount not more than Rs.2000" is only an exception below Rs 2,000. Reading
+    the documents and ignoring the money would approve the claims the
+    condition exists to exclude."""
+    from modules.master_rules import parse_exceptions
+
+    rules = load_expense_rules(create_master_rules_workbook(tmp_path / "m.xlsx"))
+    req = rules.supporting_requirements[(normalize_label("Repair & Maintenance Vehicle"),
+                                         normalize_label("Tyre & Accessories Replacement Exp."))]
+    capped = [e for e in parse_exceptions(req.additional_instructions) if e.max_amount == 2000.0]
+    assert capped, parse_exceptions(req.additional_instructions)
+    assert capped[0].applies_to_amount(1500.0)
+    assert not capped[0].applies_to_amount(2500.0)
+
+
+#: Exception sentences in the master that name no document at all, so there is
+#: nothing to approve on and nothing to parse. Both look like the sheet rather
+#: than the reader: one trails off mid-sentence, the other is a stray joining
+#: word. Listed by name so that a NEW unreadable exception still fails below
+#: instead of being quietly ignored.
+EXCEPTIONS_THAT_NAME_NO_DOCUMENT = {
+    ("PMC Expense", "Legal expenses"),
+    ("FHTC connection expenses", "FHTC connection expensees"),
+}
+
+
+def test_every_exception_in_the_master_parses_into_a_rule() -> None:
+    """A sentence nobody can read into documents is a rule the agent ignores
+    while the sheet says it applies. If one stops parsing - new wording, a
+    document kind not in the list - this is where it shows."""
+    from modules.master_rules import parse_exceptions
+
+    unreadable = []
+    for group, sub, doc, m, pay, bill, instructions in ANNEXURE_1_RULES:
+        text = (instructions or "").strip()
+        if not text or (group, sub) in EXCEPTIONS_THAT_NAME_NO_DOCUMENT:
+            continue
+        if not parse_exceptions(text):
+            unreadable.append(f"{group} / {sub}: {text[:70]}")
+    assert not unreadable, unreadable
+
+
+def test_the_known_empty_exceptions_are_still_the_only_empty_ones() -> None:
+    """The flip side: if Accounts fills one of those two in, this fails and the
+    name comes off the list rather than the new wording being skipped."""
+    from modules.master_rules import parse_exceptions
+
+    for group, sub in EXCEPTIONS_THAT_NAME_NO_DOCUMENT:
+        rule = next(r for r in ANNEXURE_1_RULES if r[0] == group and r[1] == sub)
+        assert not parse_exceptions(rule[6]), f"{group} / {sub} now names a document"
